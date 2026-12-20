@@ -13,6 +13,11 @@ Omit `--headless` to use the display window. The QY7 guest takes longer to
 reach its display than the QY8 guest. The machine connects its display
 microcontroller to SCIF3; panel input is represented as guest protocol frames.
 
+For QY7, the launcher defaults to `-icount shift=2,sleep=off` when no
+`-icount` argument is supplied. This keeps WinCE time aligned with virtual
+time during idle periods. Pass `-icount shift=2,sleep=on` explicitly to opt
+back into host-time sleeping.
+
 ## Flash images without boot loaders
 
 A unit's NOR starts with the IPL, and the later boot stages copy the kernel
@@ -297,7 +302,10 @@ blank lines and lines beginning with `#` are ignored:
 
 The RCAN mailbox mechanism and interrupt behavior are unchanged. An injected
 frame with no configured mailbox is logged with `mailbox=-1` before using the
-existing SCPU receive path.
+existing SCPU receive path. `can-replay` uses the same fallback when no RCAN
+mailbox accepts a frame, dropping the frame if the SCPU link is not yet
+established or its transmit queue holds 32 or more frames. Above the link
+limit (~150 frames/s total), frames are dropped.
 
 Dynamic QY7 replay confirmed that each tested subtype `36 86 60 xx yy`,
 `36 83 3B FF xx`, and `36 86 6A xx yy` reaches the `lcddrv` key queue,
@@ -358,7 +366,8 @@ Service menu: on the map, `M M M O O M` (MAP three times, POWER twice, MAP)
 opens the system diagnostic menu (self diagnosis, confirmation/adjustment),
 the documented way into Software Update on these units.
 
-The MCAN keyboard input property is enabled only on QY7. Its first host key
+The MCAN key sequence lives in `hw/misc/clarion_mcan_panel.c`; QY8 uses it
+for STATUS and ZERO EMISSION (see the QY8 reference). On QY7 the first host key
 starts the observed F-frame refresh and sends the observed `E0`/type-2 setup
 before the press/release pair. Later pairs advance the three-bit message number
 so both frames pass the session duplicate filter.
@@ -391,24 +400,32 @@ address lists.
 ## Debugging with a host debugger
 
 Pausing the QEMU process with a host debugger while the guest is idle can let
-the virtual clock catch up when execution resumes if `-icount` uses its
-default `sleep=on`. On QY7 this can expire the modeled watchdog and make the
-launcher print `power cycle; restarting QEMU`. This is a watchdog reset, not
-the guest OFFP power-off path.
+the virtual clock catch up when execution resumes if `-icount` uses
+`sleep=on`. The QY7 launcher defaults to `sleep=off`, but an explicit
+`-icount shift=2,sleep=on` opts into the sleeping behavior. In `sleep=on`,
+the WinCE idle path arms TMU0 as a one-shot. Measured late wakeups (p90
+34 ms, maximum 157 ms) are not reflected in the guest clock, which fell
+behind virtual time by about half. The missed accounting is an inference
+from the measured clock difference and the kernel's separate timer paths.
+Use `sleep=off` for QY7 runs that need WinCE time to track virtual time.
 
 The QY7 watchdog is mapped at `0xFFCC0000` and uses `QEMU_CLOCK_VIRTUAL`.
-Its default `wdt-pclk` is a provisional 24 MHz value, based on the documented
-EXTAL frequency because the QY7 watchdog Pck has not been measured. With the
-guest's observed watchdog settings this gives an estimated 4.38-second
-timeout; the guest feeds it at about 3-second intervals.
+Its default `wdt-pclk` is 10,542,872 Hz, the mean of four hardware marker
+samples calibrated against the 2.625 MHz TMU clock (absolute rate is an
+INFERENCE). The measured WDT/TMU ratio is 4.01633 (PROVEN); a P/4
+relationship is not confirmed. With the observed `WDTST=0x191`
+and `WTBST=0`, the model's counter formula gives an approximately 10.0-second
+timeout, above the approximately 3.001-second WinCE feed interval. The
+hardware samples and calculations are recorded in T311's evidence report.
 
 In T290, five-second host-debugger stops with `wdt=on` caused a watchdog
-power-cycle in 3/3 runs with the wrapper's `-icount shift=2` (the default
-`sleep=on`). With `-icount shift=2,sleep=off`, 0/3 runs power-cycled. A
-shorter one-second stop passed in one recorded control, so a short
-stop is not a guarantee: the watchdog's phase matters. The `qy7_wdt_timeout`
-trace event appeared before each observed restart in the five-second default
-`icount` controls.
+power-cycle in 3/3 runs with `-icount shift=2,sleep=on`; with
+`-icount shift=2,sleep=off`, 0/3 runs power-cycled. A shorter one-second stop
+passed in one recorded control, so a short stop is not a guarantee: the
+watchdog's phase matters. The `qy7_wdt_timeout` trace event appeared before
+each observed restart in the five-second `sleep=on` controls. The QY7
+launcher's default is now `sleep=off`; supply `sleep=on` explicitly to repeat
+the earlier default-mode condition.
 
 For host-debugger sessions, use:
 
@@ -457,6 +474,21 @@ keys, retries, and acknowledgements with:
 build-release/qemu-clarion --read-only --headless NOR SD \
     -trace 'clarion_dispmicom_*'
 ```
+
+## Display panel protocol (SCIF3)
+
+On QY7 (`chip=470-2754-05`), the display microcontroller on SCIF3 uses
+`DLE STX … DLE ETX BCC` framing (9600 8O1) with `DLE` byte stuffing and
+two-byte `10 06` (ACK) / `10 15` (NAK) outside frames. Every panel frame
+waits for a guest `10 06` ACK and repeats once if unacknowledged (PROVEN
+from hardware logs); the model uses a 60 ms timeout (INFERENCE from
+`lcddrv.dll` `LinkWatchTimerThread` at `0x03cf81d4..0x03cf81e6`, consistent
+with hardware where a ~110 ms delayed ACK still triggered a repeat):
+
+- `23` -> `10 06`, then `24 30 73 "470-2754-05" 00`
+- `25` -> `10 06`, then `70 31` (internal status OK)
+- `42 …` / `43 …` -> `10 06`, then echoes `42 …` / `43 …` with command payload
+- `71` -> `10 06`, then `71`
 
 Other guest-driven model diagnostics using `LOG_GUEST_ERROR` are available
 with `-d guest_errors`; this category can be verbose. Launcher messages, unit identification, and real

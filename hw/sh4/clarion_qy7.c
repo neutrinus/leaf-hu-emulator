@@ -19,6 +19,7 @@
 #include "hw/misc/clarion_qy7_regs.h"
 #include "hw/misc/clarion_usbphy.h"
 #include "hw/misc/clarion_dispmicom.h"
+#include "hw/misc/clarion_mcan_panel.h"
 #include "hw/misc/clarion_micom.h"
 #include "hw/misc/clarion_scpu.h"
 #include "hw/misc/clarion_rcan.h"
@@ -64,14 +65,11 @@
  */
 #define QY7_TMU_CLOCK 42000000
 /*
- * QY-7201N-A Hardware Manual p. 41 documents EXTAL = 24 MHz, but not the
- * QY7 WDT Pck. Use EXTAL as an explicit provisional proxy. With WDTST=0x191
- * and WTBST=0, the SH7785 formula gives about 4.38 s at 24 MHz; the inferred
- * 42.1 MHz P-clock would give about 2.51 s, shorter than the measured WinCE
- * feed interval of about 3.001 s. The SH77722 timer needs the step 7b marker
- * measurement before its exact clock can be claimed.
+ * Four hardware marker samples measured a mean WDT/TMU ratio of 4.01633
+ * (PROVEN). The 10,542,872 Hz absolute rate is an INFERENCE calibrated from
+ * the TMU's 2.625 MHz clock; a P/4 relationship is not confirmed.
  */
-#define QY7_WDT_PCLK 24000000
+#define QY7_WDT_PCLK 10542872
 #define QY7_SCIF_BASE 0xffe46000
 /*
  * serial_scif.dll keeps a table of eight SCIF channels at 0xffe40000 +
@@ -136,16 +134,14 @@ typedef struct QY7MachineState {
     char *can_log_path;
     char *can_replay_path;
     DeviceState *scpu;
-    QEMUTimer *mcan_refresh;
-    QEMUTimer *mcan_key_timer;
-    bool mcan_keyboard_started;
-    uint8_t mcan_sequence;
-    uint8_t mcan_key_code;
-    unsigned mcan_key_stage;
+    ClarionMcanPanel *mcan_panel;
     ClarionRcan *rcan;
     uint32_t du_dotclk;
+    bool du_dirty_tracking;
+    bool du_dirty_verify;
     uint32_t du_panel_width;
     uint32_t du_panel_height;
+    bool tmu_slew_lost_ticks;
 } QY7MachineState;
 
 typedef struct QY7DispSink {
@@ -206,8 +202,8 @@ static const MemoryRegionOps qy7_ssi_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
-static void qy7_mcan_refresh(void *opaque);
-static void qy7_mcan_key_timer(void *opaque);
+static void qy7_mcan_inject(void *opaque, uint16_t id, const uint8_t *data,
+                            unsigned len);
 static char *qy7_gps_lat_get(Object *obj, Error **errp);
 static void qy7_gps_lat_set(Object *obj, const char *value, Error **errp);
 static char *qy7_gps_lon_get(Object *obj, Error **errp);
@@ -220,6 +216,27 @@ static void qy7_get_gps_course(Object *obj, Visitor *v, const char *name,
                                void *opaque, Error **errp);
 static void qy7_set_gps_course(Object *obj, Visitor *v, const char *name,
                                void *opaque, Error **errp);
+
+static char *qy7_tmu_lost_ticks_get(Object *obj, Error **errp)
+{
+    QY7MachineState *s = (QY7MachineState *)obj;
+
+    return g_strdup(s->tmu_slew_lost_ticks ? "slew" : "discard");
+}
+
+static void qy7_tmu_lost_ticks_set(Object *obj, const char *value,
+                                   Error **errp)
+{
+    QY7MachineState *s = (QY7MachineState *)obj;
+
+    if (strcmp(value, "slew") && strcmp(value, "discard")) {
+        error_setg(errp,
+                   "invalid tmu-lost-ticks '%s' (expected slew or discard)",
+                   value);
+        return;
+    }
+    s->tmu_slew_lost_ticks = !strcmp(value, "slew");
+}
 
 static void qy7_gps_position_update(QY7MachineState *s)
 {
@@ -238,6 +255,11 @@ static void qy7_tcu_netdev_set(Object *obj, const char *value, Error **errp);
 static void qy7_uart_tx(void *opaque, uint8_t byte)
 {
     clarion_scpu_rx_byte(opaque, byte);
+}
+
+static int qy7_scpu_tx(void *opaque, const uint8_t *buf, int len)
+{
+    return clarion_qy7_uart_rx(opaque, buf, len);
 }
 
 static int qy7_dispmicom_sink(void *opaque, const uint8_t *buf, int len)
@@ -294,6 +316,12 @@ static void qy7_machine_instance_init(Object *obj)
     QY7MachineState *s = (QY7MachineState *)obj;
 
     s->dipsw = CLARION_QY7_DEFAULT_DIPSW;
+    s->tmu_slew_lost_ticks = true;
+    object_property_add_str(obj, "tmu-lost-ticks", qy7_tmu_lost_ticks_get,
+                            qy7_tmu_lost_ticks_set);
+    object_property_set_description(obj, "tmu-lost-ticks",
+        "TMU overflow policy: replay coalesced overflows (slew, default) "
+        "or discard");
     s->wdt_pclk_hz = QY7_WDT_PCLK;
     s->speed_kmh = 0;
     s->vehicle_pulses_per_km = 5096;
@@ -317,8 +345,8 @@ static void qy7_machine_instance_init(Object *obj)
     s->gps_status = 0x01;
     s->gps_lat = g_strdup("59.91");
     s->gps_lon = g_strdup("10.75");
-    s->mcan_refresh = timer_new_ns(QEMU_CLOCK_VIRTUAL, qy7_mcan_refresh, s);
-    s->mcan_key_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, qy7_mcan_key_timer, s);
+    s->mcan_panel = clarion_mcan_panel_new(&clarion_mcan_panel_qy7,
+                                           qy7_mcan_inject, s);
     object_property_add_uint8_ptr(obj, "micom-generic-reply-subcode",
         &s->micom_generic_reply_subcode, OBJ_PROP_FLAG_READWRITE);
     object_property_add_bool(obj, "tcu", qy7_get_tcu, qy7_set_tcu);
@@ -333,6 +361,7 @@ static void qy7_machine_instance_init(Object *obj)
      * measured board value. Zero disables frame ticks.
      */
     s->du_dotclk = 33333333;
+    s->du_dirty_tracking = true;
     s->du_panel_width = 800;
     s->du_panel_height = 480;
     object_property_add_uint32_ptr(obj, "du-panel-width",
@@ -658,6 +687,20 @@ static void qy7_set_bcm(Object *obj, bool value, Error **errp)
     ((QY7MachineState *)obj)->bcm_on = value;
 }
 
+#define QY7_SCPU_MAX_PENDING 32
+
+static void qy7_rcan_rx_fallback(void *opaque, uint16_t id,
+                                 const uint8_t *data, unsigned len)
+{
+    QY7MachineState *s = opaque;
+
+    if (!s->scpu || !clarion_scpu_linked(s->scpu) ||
+        clarion_scpu_pending(s->scpu) >= QY7_SCPU_MAX_PENDING) {
+        return;
+    }
+    clarion_scpu_can_rx(s->scpu, id, data, len);
+}
+
 static void qy7_inject_can(QY7MachineState *s, uint16_t id, const uint8_t *data,
                            unsigned len)
 {
@@ -666,112 +709,10 @@ static void qy7_inject_can(QY7MachineState *s, uint16_t id, const uint8_t *data,
     }
 }
 
-static void qy7_mcan_refresh(void *opaque)
+static void qy7_mcan_inject(void *opaque, uint16_t id, const uint8_t *data,
+                            unsigned len)
 {
-    QY7MachineState *s = opaque;
-    static const uint8_t frame[8] = { 0xf0, 0x00, 0x00, 0x01 };
-
-    if (!s->mcan_keyboard_started) {
-        return;
-    }
-    qy7_inject_can(s, 0x681, frame, sizeof(frame));
-    timer_mod(s->mcan_refresh,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 140 * 1000 * 1000);
-}
-
-static uint8_t qy7_mcan_next_sequence(QY7MachineState *s)
-{
-    s->mcan_sequence = (s->mcan_sequence + 0x10) & 0x70;
-    if (!s->mcan_sequence) {
-        s->mcan_sequence = 0x10;
-    }
-    return s->mcan_sequence;
-}
-
-#define MCAN_CODE_AUDIO_ONOFF 0xf0
-#define MCAN_FUNC_AUDIO_ONOFF 0x20
-
-static void qy7_mcan_key_timer(void *opaque)
-{
-    QY7MachineState *s = opaque;
-    static const uint8_t ack[8] = { 0xe0 };
-    static const uint8_t state[8] = { 0x03, 0x40, 0x00, 0x2c };
-    uint8_t frame[8] = { 0x04, 0, 0x40, 0x0d };
-
-    if (s->mcan_key_stage == 3) {
-        qy7_inject_can(s, 0x681, ack, sizeof(ack));
-        s->mcan_key_stage = 4;
-        timer_mod(s->mcan_key_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 20 * 1000 * 1000);
-        return;
-    }
-    if (s->mcan_key_stage == 4) {
-        qy7_inject_can(s, 0x681, state, sizeof(state));
-        s->mcan_key_stage = 1;
-        timer_mod(s->mcan_key_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1600 * 1000 * 1000);
-        return;
-    }
-    if (s->mcan_key_stage == 1) {
-        frame[1] = qy7_mcan_next_sequence(s);
-        if (s->mcan_key_code == MCAN_CODE_AUDIO_ONOFF) {
-            frame[2] = MCAN_FUNC_AUDIO_ONOFF;
-            frame[4] = 0x00;
-            qy7_inject_can(s, 0x681, frame, sizeof(frame));
-            s->mcan_key_stage = 0;
-            qemu_log_mask(LOG_GUEST_ERROR,
-                          "clarion-qy7: MCAN audio on/off key code=%02x\n",
-                          s->mcan_key_code);
-            return;
-        }
-        frame[4] = s->mcan_key_code | 0x80;
-        qy7_inject_can(s, 0x681, frame, sizeof(frame));
-        s->mcan_key_stage = 2;
-        timer_mod(s->mcan_key_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 150 * 1000 * 1000);
-        return;
-    }
-    if (s->mcan_key_stage == 2) {
-        frame[1] = qy7_mcan_next_sequence(s);
-        frame[4] = s->mcan_key_code;
-        qy7_inject_can(s, 0x681, frame, sizeof(frame));
-        s->mcan_key_stage = 0;
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "clarion-qy7: MCAN panel key pair code=%02x\n",
-                      s->mcan_key_code);
-    }
-}
-
-static void qy7_mcan_key(void *opaque, uint8_t code, bool down)
-{
-    QY7MachineState *s = opaque;
-    static const uint8_t start[8] = { 0xf0, 0x00, 0x00, 0x01 };
-    int64_t delay_ms;
-
-    if (!down) {
-        return;
-    }
-    if (s->mcan_key_stage) {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "clarion-qy7: MCAN panel key busy; ignored code=%02x\n",
-                      code);
-        return;
-    }
-    if (!s->mcan_keyboard_started) {
-        s->mcan_keyboard_started = true;
-        s->mcan_sequence = 0x40;
-        qy7_inject_can(s, 0x681, start, sizeof(start));
-        timer_mod(s->mcan_refresh,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 140 * 1000 * 1000);
-        delay_ms = 40;
-        s->mcan_key_stage = 3;
-    } else {
-        delay_ms = 200;
-        s->mcan_key_stage = 1;
-    }
-    s->mcan_key_code = code;
-    timer_mod(s->mcan_key_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay_ms * 1000 * 1000);
+    qy7_inject_can(opaque, id, data, len);
 }
 
 static bool qy7_parse_can_frame(const char *value, uint16_t *id,
@@ -1187,9 +1128,11 @@ static void qy7_init(MachineState *machine)
         sysbus_connect_irq(SYS_BUS_DEVICE(dmac), i,
                            clarion_qy7_int2_hpb_channel_irq(int2, i));
     }
-    tmu012_init(sysmem, 0xffd80000,
+    tmu012_init_with_lost_tick_policy(
+                sysmem, 0xffd80000,
                 TMU012_FEAT_TOCR | TMU012_FEAT_3CHAN | TMU012_FEAT_EXTCLK,
-                QY7_TMU_CLOCK, clarion_qy7_int2_timer_irq(int2, 0),
+                QY7_TMU_CLOCK, qmachine->tmu_slew_lost_ticks,
+                clarion_qy7_int2_timer_irq(int2, 0),
                 clarion_qy7_int2_timer_irq(int2, 1),
                 clarion_qy7_int2_timer_irq(int2, 2), NULL);
     reset = g_new0(QY7ResetData, 1);
@@ -1206,6 +1149,8 @@ static void qy7_init(MachineState *machine)
 
     qmachine->rcan = clarion_rcan_init(sysmem, 0x1ffd0000,
                                        clarion_qy7_int2_rcan_irq(int2));
+    clarion_rcan_set_rx_fallback(qmachine->rcan, qy7_rcan_rx_fallback,
+                                 qmachine);
     if (qmachine->can_log_path) {
         clarion_rcan_set_log(qmachine->rcan, qmachine->can_log_path);
     }
@@ -1225,6 +1170,8 @@ static void qy7_init(MachineState *machine)
     clarion_sh4_core_init(cpu, sysmem);
     du = qdev_new(TYPE_CLARION_DU);
     qdev_prop_set_uint32(du, "dotclk", qmachine->du_dotclk);
+    qdev_prop_set_bit(du, "dirty-tracking", qmachine->du_dirty_tracking);
+    qdev_prop_set_bit(du, "dirty-verify", qmachine->du_dirty_verify);
     qdev_prop_set_uint32(du, "panel-width", qmachine->du_panel_width);
     qdev_prop_set_uint32(du, "panel-height", qmachine->du_panel_height);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(du), &error_fatal);
@@ -1291,8 +1238,8 @@ static void qy7_init(MachineState *machine)
     scif3->dma_feed = clarion_hpbdma_feed;
     scif3->dma_eod = clarion_hpbdma_eod;
     dispmicom = qdev_new(TYPE_CLARION_DISPMICOM);
+    qdev_prop_set_string(dispmicom, "chip", "470-2754-05");
     qdev_prop_set_bit(dispmicom, "touch-input", true);
-    qdev_prop_set_bit(dispmicom, "key-input", true);
     qdev_prop_set_bit(dispmicom, "can-key-input", true);
     object_property_add_child(qdev_get_machine(), "qy7-dispmicom",
                               OBJECT(dispmicom));
@@ -1302,7 +1249,8 @@ static void qy7_init(MachineState *machine)
     scif3->dispmicom = dispmicom;
     scif3->dispmicom_tx = clarion_dispmicom_rx_byte;
     clarion_dispmicom_set_sink(dispmicom, qy7_dispmicom_sink, disp_sink);
-    clarion_dispmicom_set_can_key_sink(dispmicom, qy7_mcan_key, qmachine);
+    clarion_dispmicom_set_can_key_sink(dispmicom, clarion_mcan_panel_key,
+                                       qmachine->mcan_panel);
     /* SCIF7: the same polling routine, SCFSR at VA 0x2f0010. */
     scif7 = qy7_scif_with_alias(sysmem, QY7_SCIF7_BASE, "qy7.scif7", 7,
                                 clarion_qy7_int2_scif_irq(int2, 7));
@@ -1440,7 +1388,7 @@ static void qy7_init(MachineState *machine)
                            clarion_qy7_int2_uart_irq(int2));
         scpu = qdev_new(TYPE_CLARION_SCPU);
         qmachine->scpu = scpu;
-        clarion_scpu_attach_uart(scpu, uart);
+        clarion_scpu_set_tx(scpu, qy7_scpu_tx, uart);
         qdev_realize_and_unref(scpu, NULL, &error_fatal);
         clarion_qy7_uart_set_tx(uart, qy7_uart_tx, scpu);
         if (qmachine->bcm_on) {
@@ -1469,17 +1417,34 @@ static void qy7_init(MachineState *machine)
 
 }
 
+static GlobalProperty qy7_compat_props[] = {
+    { TYPE_CLARION_DU, "qy7-power-on-pattern", "on" },
+};
+
 static void qy7_machine_init(MachineClass *mc)
 {
     mc->desc = "Clarion QY7 (Renesas SH77722 SH-NaviJ2)";
     mc->init = qy7_init;
     mc->default_cpu_type = TYPE_SH77722_CPU;
     mc->ignore_memory_transaction_failures = true;
+    compat_props_add(mc->compat_props, qy7_compat_props,
+                     G_N_ELEMENTS(qy7_compat_props));
 }
 
 static void qy7_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
+
+    object_class_property_add_bool_ptr(
+        oc, "du-dirty-tracking", offsetof(QY7MachineState, du_dirty_tracking),
+        OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "du-dirty-tracking",
+        "Track DU framebuffer RAM changes (default on)");
+    object_class_property_add_bool_ptr(
+        oc, "du-dirty-verify", offsetof(QY7MachineState, du_dirty_verify),
+        OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "du-dirty-verify",
+        "Compare DU incremental output against a full frame (default off)");
 
     qy7_machine_init(mc);
     object_class_property_add_uint8_ptr(
@@ -1489,8 +1454,8 @@ static void qy7_machine_class_init(ObjectClass *oc, const void *data)
         oc, "wdt-pclk", offsetof(QY7MachineState, wdt_pclk_hz),
         OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "wdt-pclk",
-        "Provisional WDT Pck in Hz (default 24000000, using documented "
-        "24 MHz EXTAL as a proxy; QY7 WDT Pck is not measured)");
+        "QY7 WDT Pck in Hz (default 10542872; inferred from four hardware "
+        "marker samples calibrated against the 2.625 MHz TMU clock)");
     object_class_property_add_bool_ptr(
         oc, "wdt", offsetof(QY7MachineState, wdt_enabled),
         OBJ_PROP_FLAG_READWRITE);

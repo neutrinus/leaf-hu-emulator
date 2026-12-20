@@ -50,7 +50,10 @@ Every tagged release (``v*``) on the GitHub Releases page carries ready-made
 archives, ``qemu-clarion-<tag>-<os>-<arch>.tar.gz``, for macOS (arm64) and
 Linux (x86_64). Each one holds the launcher, both emulation engines
 (``libexec/``) and all the shared libraries they need (``lib/``), so nothing
-else has to be installed.
+else has to be installed. The regular Linux archive needs glibc 2.39
+(Ubuntu 24.04 or newer). For older systems, down to Ubuntu 18.04 (glibc
+2.27), use ``qemu-clarion-<tag>-glibc2.27-linux-x86_64.tar.gz``; its SDL
+window has no native Wayland backend and runs through XWayland there.
 
 .. code-block:: shell
 
@@ -129,9 +132,10 @@ What the launcher sets up unless you override it:
   ``-nographic`` turns this off;
 * on macOS, a visible mouse pointer over the window
   (``-display cocoa,show-cursor=on``); a click is a touch;
-* for QY7221NL, ``-icount shift=2``. That kernel reprograms its tick timer
-  in a way that does not survive host-clock timing; pass your own
-  ``-icount`` to change it.
+* for QY7221NL, ``-icount shift=2,sleep=off``. WinCE's idle-time TMU0
+  wakeups can be late with ``sleep=on``, and the guest clock does not account
+  for the elapsed time. Pass your own ``-icount`` to override this default;
+  for example, ``-icount shift=2,sleep=on`` opts back into sleeping.
 
 The QY8 screen is not immediate: the consent screen appears after roughly
 45 to 100 seconds, depending on the host.

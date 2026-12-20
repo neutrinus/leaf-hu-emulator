@@ -208,6 +208,9 @@ typedef struct CanAutoReply {
 struct RenesasCANState {
     SysBusDevice parent_obj;
 
+    RenesasCanTxFn tx_listener;
+    void *tx_listener_opaque;
+
     MemoryRegion iomem;
     qemu_irq irq;
 
@@ -275,6 +278,9 @@ struct RenesasCANState {
     char *tcu_hw_version;
     uint8_t tcu_sw_ver[3];
     uint8_t tcu_hw_ver[3];
+
+    RenesasCanRxFallbackFn rx_fallback;
+    void *rx_fallback_opaque;
 };
 
 typedef struct CanTcuRecord {
@@ -481,7 +487,8 @@ static void can_deliver_rx(RenesasCANState *s, int mbidx, uint32_t id, bool ext,
                            uint8_t dlc, const uint8_t *data,
                            const char *source);
 static void can_inject(RenesasCANState *s, uint32_t id, bool ext, uint8_t dlc,
-                       const uint8_t *data, const char *source);
+                       const uint8_t *data, const char *source,
+                       bool fallback);
 
 /*
  * Put a frame in receive mailbox mbidx and set "data ready" (MCTL_DATA).
@@ -640,6 +647,10 @@ static void can_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
                                      data);
                     can_log_frame(s, "TX", mbidx, id, ext, dlc, data, NULL);
                     can_tcu_auto_reply_tx(s, id, ext, dlc, data);
+                    if (s->tx_listener && !ext) {
+                        s->tx_listener(s->tx_listener_opaque, id, data,
+                                       MIN(dlc, 8));
+                    }
                     /* "sent" at once: TRMREQ cleared, data ready */
                     s->ctl[mbidx] = (s->ctl[mbidx] & ~MCTL_TRMREQ) |
                                     MCTL_DATA;
@@ -768,15 +779,27 @@ static bool can_parse_frame(const char *str, uint32_t *id, bool *ext,
 }
 
 static void can_inject(RenesasCANState *s, uint32_t id, bool ext, uint8_t dlc,
-                       const uint8_t *data, const char *source)
+                       const uint8_t *data, const char *source, bool fallback)
 {
     int mbidx = can_find_rx_mailbox(s, id, ext);
 
     if (mbidx < 0) {
         can_log_frame(s, "RX", -1, id, ext, dlc, data, source);
+        if (fallback && !ext && id <= 0x7ff && s->rx_fallback) {
+            s->rx_fallback(s->rx_fallback_opaque, id, data, MIN(dlc, 8));
+        }
         return;
     }
     can_deliver_rx(s, mbidx, id, ext, dlc, data, source);
+}
+
+void renesas_can_set_rx_fallback(DeviceState *dev, RenesasCanRxFallbackFn fn,
+                                 void *opaque)
+{
+    RenesasCANState *s = RENESAS_CAN(dev);
+
+    s->rx_fallback = fn;
+    s->rx_fallback_opaque = opaque;
 }
 
 static void can_tcu_auto_reply_free(CanAutoReply *reply)
@@ -826,7 +849,7 @@ static void can_tcu_auto_reply_tick(void *opaque)
             reply->trigger);
     min_gap_ms = reply->min_gap_ms;
     can_inject(s, reply->id, reply->ext, reply->dlc, reply->data,
-               "tcu-auto-reply");
+               "tcu-auto-reply", false);
     can_tcu_auto_reply_free(reply);
     reply = g_queue_peek_head(&s->tcu_auto_replies);
     if (reply) {
@@ -1347,6 +1370,22 @@ static void can_tcu_auto_reply_tx(RenesasCANState *s, uint32_t id, bool ext,
     }
 }
 
+void renesas_can_set_tx_listener(DeviceState *dev, RenesasCanTxFn fn,
+                                 void *opaque)
+{
+    RenesasCANState *s = RENESAS_CAN(dev);
+
+    s->tx_listener = fn;
+    s->tx_listener_opaque = opaque;
+}
+
+void renesas_can_inject_frame(DeviceState *dev, uint32_t id,
+                              const uint8_t *data, unsigned dlc)
+{
+    can_inject(RENESAS_CAN(dev), id, false, MIN(dlc, 8), data, "mcan-panel",
+               false);
+}
+
 static void can_rx_set(Object *obj, const char *value, Error **errp)
 {
     RenesasCANState *s = RENESAS_CAN(obj);
@@ -1358,7 +1397,7 @@ static void can_rx_set(Object *obj, const char *value, Error **errp)
         error_setg(errp, "renesas-can: can-rx expects ID#DATA in hex");
         return;
     }
-    can_inject(s, id, ext, dlc, data, NULL);
+    can_inject(s, id, ext, dlc, data, NULL, true);
 }
 
 static void can_rx_seq_tick(void *opaque)
@@ -1366,7 +1405,7 @@ static void can_rx_seq_tick(void *opaque)
     RenesasCANState *s = opaque;
     CanRxSeqFrame *frame = &s->rx_seq[s->rx_seq_index++];
 
-    can_inject(s, frame->id, frame->ext, frame->dlc, frame->data, NULL);
+    can_inject(s, frame->id, frame->ext, frame->dlc, frame->data, NULL, true);
     if (s->rx_seq_index == s->n_rx_seq) {
         g_clear_pointer(&s->rx_seq, g_free);
         s->n_rx_seq = 0;
@@ -1519,7 +1558,7 @@ static void can_replay_tick(void *opaque)
 {
     CanRxReplay *r = opaque;
 
-    can_inject(r->s, r->id, r->ext, r->dlc, r->data, NULL);
+    can_inject(r->s, r->id, r->ext, r->dlc, r->data, NULL, true);
     timer_mod(r->timer,
              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + r->period_ms);
 }

@@ -75,7 +75,11 @@ the same command line is merged with the first.
 | `gps-course` | `0` | course in degrees |
 | `du-dotclk` | `33333333` | display dot clock in Hz; `0` disables frame ticks. An assumed reference value, not a measured board clock |
 | `du-spi` | `31` | GIC line of the display frame interrupt |
-| `i2c-empty` | `off` | I2C0..I2C2 as empty buses: an immediate NACK instead of a bus timeout |
+| `i2c` | `on` | I2C0..I2C2 controllers and buses; an address with no device NACKs at once. `off` leaves them unmodeled, so every transfer times out after 3 s |
+| `dsp-stub` | `on` | register-file stub for the tuner DSP, I2C0 `0x1c` (requires `i2c=on`) |
+| `video-stub` | `on` | register-file stub for the video decoder, I2C0 `0x44` (requires `i2c=on`) |
+| `tuner-stub` | `on` | register-file stubs for the tuners, I2C1 `0x60` and `0x61` (requires `i2c=on`) |
+| `usb-stub` | `on` | register-file stub for the USB-side chip, I2C2 `0x10` (requires `i2c=on`) |
 | `i2c4` | `on` | Bounded I2C4 controller model at `0xffc73000` (the touchscreen bus) |
 | `i2c4-recorder` | `off` | transaction recorder on I2C4, address `0x24` |
 | `tma460` | `on` | TMA460 touchscreen controller model on I2C4 (requires `i2c4=on`); on the `g214` board a TMA616 at `0x67` instead |
@@ -83,8 +87,20 @@ the same command line is merged with the first.
 | `tcu` | `on` | Attach the Sierra USB CDC ACM modem model to the EHCI bus |
 | `tcu-chardev` | `tcu` | Chardev ID used for modem data when `tcu=on` |
 | `tcu-netdev` | unset on direct QEMU runs; `tcu` in `qemu-clarion` | QEMU network backend for the built-in modem and PPP adapter |
-| `ignition` | `on` | synthetic IGN input while the built-in TCU is enabled |
+| `ignition` | `on` | IGN input; `on` makes the guest see IGN ON, `off` IGN OFF; independent of `tcu` |
 | `gpio-port10` | `on` | synthetic GPIO port 10 input while the built-in TCU is enabled |
+| `car` | `on` | built-in vehicle sub CPU on HSCIF0 (see "Vehicle sub CPU"); startup only |
+| `car-soc` | `65` | state of charge in %, 0..100 |
+| `car-range` | `120` | estimated range in km |
+| `car-ready` | `on` | car switched on (READY); IGN follows it |
+| `car-gear` | `P` | `P`, `R`, `N`, `D` or `B`; `R` also sets `reverse` |
+| `car-speed` | `0` | speed in km/h, 0..250; in drive mode the speed the car accelerates to |
+| `car-power` | `0` | motor power in kW for static mode, -30..100; negative is regeneration |
+| `car-odo` | `45000` | odometer in km |
+| `car-plugged` | `off` | charge cable connected; kept, but no frame carries it yet |
+| `car-charging` | `off` | charging; keeps IGN on while `car-ready=off` |
+| `car-mode` | `static` | `static`, `drive` or `charge` |
+| `car-timer1`..`car-timer4` | `unset` | VCM timers (1, 2 charge; 3, 4 climate): `HH:MM-HH:MM [on\|off] [days=DDDDDDD]` (`--:--` for an unset side) or `unset [days=DDDDDDD]`; see "VCM timers" |
 
 ### TCU modem model
 
@@ -94,7 +110,7 @@ IN and bulk IN/OUT endpoints; both route data through the configured QEMU
 chardev when one is configured. It is enabled by default, matching the TCU's
 presence on the vehicle bus. Without a matching chardev ID or `tcu-netdev`,
 the USB device still enumerates, but AT commands receive no response. Use
-`tcu=off` to disable the device and synthetic TCU, IGN, and GPIO inputs. The built-in AT
+`tcu=off` to disable the device and the synthetic TCU and GPIO inputs. The built-in AT
 modem and PPP adapter are enabled only when `tcu-netdev` names a QEMU network
 backend and no chardev is connected. For an isolated QEMU user network:
 
@@ -170,12 +186,18 @@ QY7-series unit (SH-4) is rejected: this machine does not model it.
 A typical configuration with touch:
 
 ```
--M clarion-qy8,du-dotclk=33333333,i2c-empty=on
+-M clarion-qy8,du-dotclk=33333333
 ```
 
 The touchscreen bus, controller, and synthetic profile are enabled by default.
 Disable them explicitly with `i2c4=off,tma460=off,tma460-profile=off` when a
-test needs the original no-touch behavior. `i2c-empty` remains opt-in.
+test needs the original no-touch behavior.
+
+The register-file stubs ACK every transfer, keep what is written and return
+it on reads; an unwritten register reads `0x00`. They stand in for chips the
+audio drivers wait on, so the Audio screen, source switching and the
+engineering menu work without a tuner model. Turn one off to put a real
+model at its address.
 
 ### GNSS receiver
 
@@ -264,7 +286,13 @@ beginning with `#` are ignored:
 
 `can-rx` is write-only; set it with QMP after machine initialization. A frame
 with no configured receive mailbox is still recorded in `can-log` with
-`mailbox=-1` and is not delivered to the guest.
+`mailbox=-1`. Standard-ID frames (`<= 0x7ff`) from `can-rx`, `can-replay`,
+or `rx-seq` that match no receive mailbox are forwarded to the vehicle sub CPU
+when `car=on` and HSCIF0 has no chardev; frames are dropped while the sub-CPU
+link is not yet established or its transmit queue holds 32 or more frames
+(the car model itself stops queuing at 8). Above the link limit (~150 frames/s
+together with model frames), frames are dropped. TCU auto-reply frames
+(`source=tcu-auto-reply`) are never forwarded to the sub CPU.
 
 `rx-seq` schedules a one-shot sequence through the same receive path. Its
 semicolon-separated items are `DELAY_MS ID#DATA`; each delay is relative to
@@ -375,11 +403,124 @@ replies; the head unit logs the three bytes as upper, middle and lower.
 QY7 does not use this responder. Its IDs come from the USB modem's
 `AT+XNAD_DCM_PARAMS_*` replies, which are fixed placeholders.
 
+### Vehicle sub CPU
+
+The Leaf's vehicle CAN (charge, range, gear, speed, power, odometer) does
+not pass through the SoC's CAN controller. `CAN.dll` takes it from a sub CPU
+on HSCIF0, which the guest opens as `SCI6:`. The link uses the QY7 sub-CPU
+framing (`hw/misc/clarion_scpu.c`): `10 02 | body | 10 03 | BCC`, each frame
+answered with `10 06`.
+
+`car=on`, the default, puts that sub CPU and a small car model
+(`hw/misc/clarion_qy8_car.c`) on HSCIF0. The model answers the hello (`23`)
+with a version block, acknowledges the registrations (`41`..) and transmit
+requests (`51`..), and then sends every registered ID it knows at its period
+on the virtual clock: 100 ms, or 500 ms for `0x5b3`, `0x5a9`, `0x5e3` and
+`0x5f9`. A frame waits for the guest's `10 06` to the one before, 200 ms at
+most.
+
+The `car-*` properties can be changed with `qom-set` while the guest runs;
+the next frame carries the new value. Both firmware families are served
+without a switch, because a unit only gets the IDs it registered: G214 reads
+the range from `0x2de` (0.1 km), G218 from `0x5a9` (km).
+
+| ID | Carries |
+|---|---|
+| `0x50d` | state of charge |
+| `0x5bc`, `0x5b3` | battery GIDs, derived from the charge (281 at 100 %) |
+| `0x5a9`, `0x2de` | estimated range |
+| `0x260` | motor power: raw 2000 is 0 kW, 20 steps per kW up to 100 kW, 2000 steps for 30 kW of regeneration |
+| `0x510` | energy counters, Climate Control (0 kW) and Other (0.3 kW) gauges |
+| `0x280`, `0x355` | speed, km as the distance unit |
+| `0x5c5` | odometer |
+| `0x421`, `0x60d`, `0x50a` | gear, READY, ignition |
+| `0x5f9` | the VCM timers and clock, see "VCM timers" |
+| `0x54a`, `0x54b`, `0x5e3`, `0x625`, `0x481` | zeros |
+| `0x286` (VDC), `0x5ea` (ADAS), `0x5c2`, `0x5ed`, `0x5f1` (AVM), `0x57a` (sonar) | zeros, so the CAN receive monitor sees every group |
+| `0x002` (STRG) | steering angle 0, sensor valid and calibrated (`b3` = `07`), counter and checksum in `b4` |
+| `0x180`, `0x1f9`, `0x551`, `0x580` (ECM), `0x284`, `0x285`, `0x354` (VDC), `0x5b0` (IDM) | zeros, the G214 groups |
+
+A registration with `'1'` in its third byte asks the sub CPU to watch the
+ID. `CAN.dll` starts such an ID as lost (`'4'`) and only a status message
+`64 <id> '3'` marks it as received; frames alone do not. The model sends
+that message once, ahead of the first frame after each registration, for both
+its own IDs and externally injected IDs not in the model table.
+
+While frames for a model ID arrive externally (via `can-rx`, `can-replay`, or
+`rx-seq`), the model suppresses its own copy of that ID. It resumes sending
+its own data after three of that ID's own periods pass without an external
+frame.
+
+#### VCM timers
+
+The charge and climate timer screens talk to the VCM with three IDs. The
+layouts are those of Vehicle.exe on the G214 (ELNI) builds; the G218 (ZE1)
+builds use the same ones.
+
+- `0x5fb` (head unit, cyclic, 6 bytes): the request. `b0` start hour `<<3`
+  | start minute / 10, `b1` timer `<<5` | end hour, `b2` end minute / 10
+  `<<5` | request code `<<2` | on `<<1` | flag, `b3`..`b4` seven 2-bit day
+  fields. `ff 1f e0 00 00 00` is idle. Hour 31 and minute 7 mean "unset".
+- `0x5fc` (head unit, cyclic, 7 bytes): the head unit's clock, `b0` hour
+  `<<3` | weekday (Sunday 1), `b1` second `<<2`, minute in `b1` bits 1..0
+  and `b2` bits 7..4. Hour 31, minute 63 or weekday 0 are invalid. Before
+  the first valid `0x5fc`, the VCM clock comes from `qemu_get_timedate()`;
+  afterwards it follows `0x5fc` and advances on `QEMU_CLOCK_VIRTUAL`.
+- `0x5f9` (VCM, 8 bytes): one timer per frame. `b0` start hour `<<3` |
+  start minute / 10, `b1` timer `<<5` | end hour, `b2` end minute / 10
+  `<<5` | status `<<2` | day 0, `b3` flag `<<7` | day 1 `<<5`, `b4` day 3
+  `<<6` | clock minute, `b5` clock hour `<<3` | weekday (0 none, Sunday 1),
+  `b6` day 4 `<<2`, `b7` day 5 `<<6` | day 6 `<<4` | on `<<3` | day 2.
+
+The head unit starts the cyclic frames with sub-CPU message `54` and
+changes their data with `55`; the model reads both, and `51`. With no
+request the model sends the four timers in turn. A request (`0x5fb` naming
+timer 1..4) is answered at once and from then on with that timer, with the
+status Vehicle.exe waits for: 0 for a read (code 0), 2 for the two write
+steps (codes 1, 2), 4 for the commit (code 4), which stores the written
+timer; code 3 drops it. Every new `0x5fb` and `0x5fc` is logged with
+`-d guest_errors`. `car-timerN` reads back and sets the stored timer:
+`HH:MM-HH:MM [on|off] [days=DDDDDDD]` (using `--:--` for an unset start or
+end, e.g. `00:10---:--` or `--:---06:50`) or `unset [days=DDDDDDD]` when
+neither side is set. Minutes must be multiples of 10 and each `D` is
+`0`..`3`; a trailing ` (being edited)` suffix is accepted for round-trip.
+Writing cancels any pending edit for that timer.
+
+`car-mode`:
+
+- `static`: the values stay as set.
+- `drive`: with `car-ready=on` and gear `D`, `B` or `R` the car pulls away
+  from standstill to `car-speed` (1.5 m/s² up, 1 m/s² down). The odometer
+  rises, charge and range fall in the ratio they had when last set, and the
+  motor power follows the road load. Selecting it sets `car-ready=on`.
+- `charge`: the charge rises by 0.02 % per second and the range with it.
+  Selecting it sets `car-plugged` and `car-charging`.
+
+Three board inputs follow the car while `car=on`: `ignition` is
+`car-ready` or `car-charging`, `reverse` is gear `R`, and `speed-kmh` is the
+car's speed in drive mode and 0 otherwise. They are written when the car's
+value changes, so a direct `qom-set` of one of them holds until then. Not
+wired: `yaw-rate`, the GPS position and speed, the parking brake and the
+lights. A car that drives therefore counts distance but does not move on
+the map; the route player still does that.
+
+A chardev on HSCIF0 (the seventh `-serial`) takes the place of the built-in
+model, so an external responder keeps working; `car=on` is then ignored
+with a warning.
+
+```sh
+qemu-clarion --read-only NOR CARD -M clarion-qy8,car=on,car-soc=65,car-range=120
+# then, over QMP
+{"execute": "qom-set", "arguments": {"path": "/machine", "property": "car-range", "value": 40}}
+```
+
 ## 3. Serial ports and SD cards
 
 **`-serial` order.** The first one is SCIF3 (the console), then SCIF0,
 SCIF1, SCIF2, SCIF4, SCIF5, HSCIF0. With `micom=on` and `dispmicom=on`,
-SCIF4 and SCIF1 are taken by the built-in models.
+SCIF4 and SCIF1 are taken by the built-in models. HSCIF0 is the vehicle
+sub-CPU link; with `car=on` and no seventh `-serial` the built-in car model
+answers there.
 
 **SD cards.** Both slots always exist; without an image a slot is empty.
 
@@ -441,11 +582,29 @@ picks the column (`row` for EUR and USA units, the default).
 | `=` / `-` | VOL knob | `0x35` | `0x35` |
 | `O` | POWER (VOL knob push) | bare `0x37` frame | bare `0x37` frame |
 | `B` | brightness (QY7 only) | — | — |
+| `T` | STATUS | MCAN `0x31` | MCAN `0x31` |
+| `Z` | ZERO EMISSION | MCAN `0x4c` | MCAN `0x4c` |
+
+STATUS and ZERO EMISSION have no panel code: they come from the MCAN switch
+panel (`hw/misc/clarion_mcan_panel.c`, shared with QY7) through the CAN model.
+The head unit polls the panel with `f0 23 0a 01 ff ff ff ff` every 500 ms,
+on `0x601` on G214 boards and `0x603` on G218; once the first key started
+it, the panel answers each poll with `f0 23 0a 02 00 00 00 00` on `0x681` /
+`0x683`. A key sends the QY7 sequence on that ID: `E0` and the type-2 setup
+on the first key, then the press/release pair `04 <seq> 40 0d <code|80>`,
+`04 <seq> 40 0d <code>`. Other frames the head unit sends to the panel are
+logged with `-d guest_errors`.
 
 Keys can also be injected over QMP: `qom-set` on `/machine/panel-micom` with
 `key="CODE[,HOLD_MS]"` (hex matrix code, default hold 150 ms) or a raw frame
 body with `frame="35 01 00"`. A zoom knob and the remaining bezel keys have
 no established codes yet.
+
+The board micom answers the GPIO reads and writes EdaDrv sends it. Pin 22
+(`EVT_GPIO_DSP_INIT`) reads 1, so the tuner code loads its DSP and band
+changes are immediate; `-global clarion-micom.dsp-init=off` makes it read 0.
+`qom-set` on `/machine/board-micom` with `inject="80 aa 0d 00 00 00 32 16"`
+queues a frame with that DATA to the head unit.
 
 ## 5. Diagnostics
 
@@ -531,7 +690,7 @@ Running:
 ```sh
 QY8_SGX_EXEC=1 QY8_SGX_NULLRENDER=all \
 build-release/qemu-system-arm \
-    -M clarion-qy8,du-dotclk=33333333,i2c-empty=on \
+    -M clarion-qy8,du-dotclk=33333333 \
     -drive if=pflash,format=raw,file=flash-rw.bin \
     -display cocoa,show-cursor=on -serial mon:stdio \
     -plugin file=qy8_m138_plugin.dylib,out=mirror.calls.jsonl,qy8r=libqy8r.dylib,artifacts=<shaders>,lookup=<table.tsv>,lookup_sha256=<sha256 of the table>,mirror=1,present=1
@@ -582,6 +741,7 @@ visible.
 | Renderer GL call log and frame dumps | `QY8_RENDER_LOG=PATH` and `QY8_RENDER_DUMP_DIR=DIR` |
 | Guest accesses and model events logged with `LOG_GUEST_ERROR` | `-d guest_errors` |
 | Display-micom protocol stream | `-trace 'clarion_dispmicom_*'` |
+| Bytes to and from the audio I2C stubs | `-trace 'clarion_i2c_stub_*'` |
 
 Examples:
 
@@ -596,6 +756,24 @@ QY8_SGX_KICKS=2 build-release/qemu-clarion --read-only --headless NOR
 # Other guest error events (can be verbose)
 build-release/qemu-clarion --read-only --headless NOR -d guest_errors
 ```
+
+## QY8 reset and watchdog
+
+The QY8 reset block at `0xffcc0000` models the watchdog registers used by
+`nk.exe`: WTCNT at `+0x00`, WTCSR at `+0x04`, RSTWDT at `+0x08`, and RSTCR
+at `+0x0c`. Keyed writes use `0x5a` for WTCNT, `0xa5` for WTCSR, `0x55` for
+RSTWDT, and `0xa55a` in the upper half of RSTCR. The kernel's normal path
+clears the WTCSR overflow flag and writes `0xa55a0001` to RSTCR; live
+QY8652NB traces show that it then feeds the watchdog with zero WTCNT writes.
+The updater instead programs a nonzero timeout, enables WTCSR, and waits for
+the watchdog reset.
+
+The firmware does not identify the meaning of RSTCR bit 0. The model treats
+it as inhibiting the normal watchdog reset, and treats a subsequent nonzero
+WTCNT configuration as an explicit request to arm the reset path for the
+updater. This interpretation is inferred from the normal and updater code
+paths. Other reset-block offsets observed during startup (`+0x80` and
+`+0x88`) remain unmodeled.
 
 ## Motion sensors
 
@@ -619,9 +797,13 @@ The QY8's GIC SPI 109 is level-sensitive. A short pulse can disappear before
 the CPU acknowledges it, so the shared device holds the IRQ high at each
 100 ms latch until the guest reads SPDPLS-B `+0x10`; that read lowers the
 line and allows the guest to re-enable the interrupt. QY7 retains its pulse
-and INT2 path. For the gyro, QY7 uses A `+0x30` with zero `0x5000`, while
-QY8's navdrv getter reads channel 0 at A `+0x40` with zero `0x4000`. The
-device's `gyro-offset` and `gyro-zero` properties select these layouts; the
+and INT2 path. For the gyro, QY7 uses A `+0x30` with zero `0x5000`. QY8 G214
+and G218 read channel 0 at A `+0x30` with the same zero. Their GPS antenna
+check (model driver type 2 in the PROD block, not 0x23) reads channel 4 at
+`+0x40` with antenna power off, then on (BCTL `+0x04` bit 2), and needs
+`(off - on) / 10` in `0x54..0x3ba`. Both return `0x9000` off and `0x8000` on.
+The device's `gyro-offset`, `gyro-zero`, `adc4-ant-off` and `adc4-ant-on`
+properties select these layouts, and `board=` picks them for QY8; the
 QY7 scale and yaw-rate sign are shared. Trace actual register reads with:
 
 ```sh

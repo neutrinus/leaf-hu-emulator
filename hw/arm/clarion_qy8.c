@@ -30,6 +30,7 @@
 #include "qemu/units.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "trace.h"
 #include "hw/core/boards.h"
 #include "hw/misc/clarion_boards.h"
 #include "hw/core/sysbus.h"
@@ -49,13 +50,17 @@
 #include "hw/misc/clarion_usbphy.h"
 #include "hw/misc/clarion_shcore.h"
 #include "hw/misc/clarion_dispmicom.h"
+#include "hw/misc/clarion_mcan_panel.h"
 #include "hw/misc/clarion_ublox.h"
 #include "hw/misc/clarion_motion_sensors.h"
+#include "hw/misc/clarion_scpu.h"
+#include "hw/misc/clarion_qy8_car.h"
 #include "hw/dma/clarion_hpbdma.h"
 #include "hw/dma/clarion_lbdma.h"
 #include "hw/sd/sd.h"
 #include "hw/net/renesas_can.h"
 #include "hw/i2c/clarion_rcar_i2c.h"
+#include "hw/i2c/clarion_i2c_stub.h"
 #include "hw/sd/renesas_sdhi.h"
 #include "hw/misc/unimp.h"
 #include "hw/char/clarion_scif.h"
@@ -248,6 +253,8 @@ static int qy8_scif_chr_index(int scif)
 
 #define BCTL_STATUS         0x00
 #define BCTL_DIPSW          0x02
+#define BCTL_OUTPUT         0x04
+#define BCTL_ANT_PWR        0x0004
 
 /* Status bits polled by the bootloader in loop @0x1148 (see below). */
 #define BCTL_ST_PWR         0x0080
@@ -260,8 +267,9 @@ static int qy8_scif_chr_index(int scif)
  * Vehicle inputs in the same word, from GPIO.dll's register reader (QY8202NA
  * @0xEF6F31E0, QY8652NB @0xEF6C3204):
  * IOCTL_GPIO_ACCESS_* -> ldrh [base] >> bit.
- * GPIO.dll polls them and signals EVT_GPIO_* on a change. All active low.
- * ST_PWR is IGN (bit 7) and ST_BOOT is NAVI_ON (bit 10) in the same table.
+ * GPIO.dll polls them and signals EVT_GPIO_* on a change. PKB, ILL and RV are
+ * active low. ST_PWR is IGN (bit 7), active high, and ST_BOOT is NAVI_ON
+ * (bit 10) in the same table.
  */
 #define BCTL_ST_PKB         0x0020      /* bit 5: 0 = parking brake on */
 #define BCTL_ST_ILL         0x0200      /* bit 9: ILL_MR, 0 = lights on */
@@ -366,9 +374,13 @@ static int qy8_scif_chr_index(int scif)
  * reported via LOG_UNIMP as qy8.hscif0. There is no evidence for inventing
  * semantics. If needed later, this is the place to investigate.
  *
+ * Receive goes through HPB-DMAC, as on the SCIF ports: RIE stays off and
+ * the driver arms channel 16 on HSRDR (hpb_chan_module[] in clarion_hpbdma.c).
+ * The FIFO is handed to that channel at the trigger level or when the line
+ * goes idle, and the idle timer closes the DMA set so short frames complete.
+ *
  * Deliberate omissions:
- *  - DMA channel: HPB-DMAC serves SCIF4 (the micom link); there is no evidence
- *    that this port enables DMA, and a slave ID must not be invented;
+ *  - transmit DMA: the guest writes SCFTDR itself, so nothing is modeled;
  *  - transmitter interrupt: as in the SCIF model, only the receiver raises
  *    the line, and only with RIE enabled;
  *  - nonzero reset values: all register storage starts at 0. Unmapped
@@ -423,6 +435,8 @@ typedef struct Qy8Hscif {
     qemu_irq irq;
     QEMUTimer *tx;              /* drain transmit FIFO */
     QEMUTimer *idle;            /* line idle -> DR, as in SCIF */
+    DeviceState *dmac;
+    DeviceState *scpu;          /* built-in sub CPU, when no chardev is given */
     uint16_t scsmr, scscr, scfcr, scsptr, scdl, sccks, hssrr;
     uint16_t hsrtrgr, hsttrgr, sclsr;
     uint8_t scbrr;
@@ -486,13 +500,43 @@ static void qy8_hscif_tx_expire(void *opaque)
     }
 }
 
+/* Hand the RX FIFO to the armed DMA channel; bytes it refuses stay queued. */
+static void qy8_hscif_rx_pump(Qy8Hscif *h)
+{
+    unsigned taken = 0;
+
+    if (h->dmac && (qy8_hscif_rdf(h) || h->dr)) {
+        while (taken < h->rx_len &&
+               clarion_hpbdma_feed(h->dmac, QY8_HSCIF_BASE + HSCIF_SCFRDR,
+                                   h->rx[taken])) {
+            taken++;
+        }
+    }
+    if (taken) {
+        memmove(h->rx, h->rx + taken, h->rx_len - taken);
+        h->rx_len -= taken;
+        if (!h->rx_len) {
+            h->dr = false;
+        }
+    }
+    qy8_hscif_update_irq(h);
+}
+
 static void qy8_hscif_idle_expire(void *opaque)
 {
     Qy8Hscif *h = opaque;
 
     if (h->rx_len) {
         h->dr = true;
-        qy8_hscif_update_irq(h);
+        qy8_hscif_rx_pump(h);
+    }
+    if (h->dmac) {
+        clarion_hpbdma_eod(h->dmac, QY8_HSCIF_BASE + HSCIF_SCFRDR);
+    }
+    if (h->rx_len) {
+        /* channel not armed yet: try again */
+        timer_mod(h->idle, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                           QY8_SCIF_IDLE_NS);
     }
 }
 
@@ -580,7 +624,11 @@ static void qy8_hscif_write(void *opaque, hwaddr addr, uint64_t val,
          * Output is synchronous, as in the SCIF model; only the occupancy
          * counter remains in the FIFO and determines TEND/TDFE.
          */
-        qemu_chr_fe_write_all(&h->chr, &ch, 1);
+        if (h->scpu) {
+            clarion_scpu_rx_byte(h->scpu, ch);
+        } else {
+            qemu_chr_fe_write_all(&h->chr, &ch, 1);
+        }
         break;
     case HSCIF_SCFCR:
         h->scfcr = val;
@@ -655,9 +703,19 @@ static void qy8_hscif_receive(void *opaque, const uint8_t *buf, int size)
         h->rx[h->rx_len++] = buf[i];
     }
     h->dr = false;
-    qy8_hscif_update_irq(h);
+    qy8_hscif_rx_pump(h);
     timer_mod(h->idle, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                        QY8_SCIF_IDLE_NS);
+}
+
+/* Bytes from the built-in sub CPU; what does not fit is offered again. */
+static int qy8_hscif_scpu_tx(void *opaque, const uint8_t *buf, int len)
+{
+    len = MIN(len, qy8_hscif_can_receive(opaque));
+    if (len > 0) {
+        qy8_hscif_receive(opaque, buf, len);
+    }
+    return len;
 }
 
 /*
@@ -722,7 +780,12 @@ static int qy8_ublox_sink(void *opaque, const uint8_t *buf, int len)
 #define QY8_TMU_SPI0        32          /* channel n -> SPI 32+n -> IRQ 64+n;
                                            verified: eboot enables IRQ 65
                                            when channel 1 starts */
-#define QY8_PCLK            65000000    /* P-clock R8A7778 */
+/*
+ * OAL nk.exe init at 0x88013800 uses r1=3125; its
+ * QueryPerformanceFrequency helper reports r1 * 1000. With TPSC=1 (/16),
+ * the OAL's 3.125 MHz count rate requires a 50 MHz TMU input clock.
+ */
+#define QY8_PCLK            50000000
 
 #define TMU_TOCR    0x00
 #define TMU_TSTR    0x04
@@ -737,7 +800,10 @@ typedef struct Qy8TmuChan {
     qemu_irq irq;
     uint32_t tcor;
     uint16_t tcr;
+    uint64_t lost_ticks;
+    uint8_t channel;
     bool running;
+    bool slew_lost_ticks;
 } Qy8TmuChan;
 
 typedef struct Qy8Tmu {
@@ -756,6 +822,17 @@ static void qy8_tmu_tick(void *opaque)
 {
     Qy8TmuChan *c = opaque;
 
+    trace_qy8_tmu_tick(c->channel, !!(c->tcr & TCR_UNF), c->lost_ticks);
+    /* Count only timer callbacks whose UNF cannot reach the guest yet. */
+    if ((c->tcr & TCR_UNF) && c->slew_lost_ticks) {
+        if (c->lost_ticks < UINT64_MAX) {
+            c->lost_ticks++;
+        }
+        return;
+    }
+    if (c->tcr & TCR_UNF) {
+        return;
+    }
     c->tcr |= TCR_UNF;
     qy8_tmu_chan_update_irq(c);
 }
@@ -846,7 +923,16 @@ static void qy8_tmu_write(void *opaque, hwaddr addr, uint64_t val,
         }
         if (addr == b + 8) {
             /* Clear UNF by writing zero to this bit. */
-            c->tcr = (val & ~TCR_UNF) | (c->tcr & val & TCR_UNF);
+            if (val & TCR_UNF) {
+                c->tcr = (val & ~TCR_UNF) | (c->tcr & TCR_UNF);
+            } else {
+                c->tcr = val & ~TCR_UNF;
+                qy8_tmu_chan_update_irq(c);
+                if (c->lost_ticks) {
+                    c->lost_ticks--;
+                    c->tcr |= TCR_UNF;
+                }
+            }
             if (c->running) {
                 ptimer_transaction_begin(c->ptimer);
                 ptimer_set_freq(c->ptimer, qy8_tmu_freq(c));
@@ -888,6 +974,7 @@ typedef struct Qy8Bctl {
     MemoryRegion mr;
     uint16_t reg[QY8_BCTL_SIZE / 2];
     SDBus *sd[QY8_NUM_SDHI];    /* SDHI buses provide card-detect state */
+    DeviceState *motion;        /* ADC channel 4 follows the antenna power bit */
 } Qy8Bctl;
 
 /*
@@ -940,6 +1027,10 @@ static void qy8_bctl_write(void *opaque, hwaddr addr, uint64_t val,
         return;
     }
     b->reg[addr >> 1] = val;
+    /* GPI1: IOCTL 0x800a20e4 (GPS antenna power) is bit 2 of the word at +0x04 */
+    if (addr == BCTL_OUTPUT && b->motion) {
+        clarion_motion_sensors_set_ant_power(b->motion, val & BCTL_ANT_PWR);
+    }
 }
 
 static const MemoryRegionOps qy8_bctl_ops = {
@@ -1477,6 +1568,8 @@ typedef struct Qy8Rst {
     uint32_t wtcnt;
     uint32_t wdt_period;
     uint32_t rst_wdt;
+    uint32_t rstcr;
+    bool wdt_reset_inhibited;
 } Qy8Rst;
 
 #define QY8_NUM_MSTP 6
@@ -1520,17 +1613,33 @@ static const MemoryRegionOps qy8_mstp_ops = {
 };
 
 /*
- * QY8652NB nk.exe @0x88015D34 enables the watchdog at 0xFFCC0004 and
- * spins at 0x88015D40. The board launcher handles the resulting overflow
- * as a fresh process and preserves read-only session overlays.
+ * QY8652NB nk.exe sets RSTCR bit 0 at 0x88022EE0 after clearing the WTCSR
+ * overflow flag at 0x88022EC0. The usual kernel path later feeds WTCNT with
+ * zero. The updater path at 0x88015D20 instead configures a nonzero timeout,
+ * enables WTCSR at 0x88015D3C, and spins at 0x88015D40.
+ *
+ * INFERENCE: RSTCR bit 0 selects the normal no-reset watchdog mode; a later
+ * nonzero WTCNT configuration is the guest's explicit request to arm a
+ * reset timeout (as in the updater). The firmware confirms the accesses and
+ * ordering, but does not name the bit.
  */
 #define QY8_RST_BASE 0xFFCC0000
 
 static void qy8_rst_expire(void *opaque)
 {
-    (void)opaque;
+    Qy8Rst *s = opaque;
+
+    if (s->wdt_reset_inhibited) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "qy8.rst: watchdog overflow at virtual %" PRId64
+                      " ms; reset inhibited by RSTCR\n",
+                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+        return;
+    }
     qemu_log_mask(LOG_GUEST_ERROR,
-                  "qy8.rst: watchdog overflow; power cycling QEMU\n");
+                  "qy8.rst: watchdog overflow at virtual %" PRId64
+                  " ms; power cycling QEMU\n",
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
     qemu_system_shutdown_request_with_code(
         SHUTDOWN_CAUSE_GUEST_SHUTDOWN,
         CLARION_POWER_CYCLE_EXIT_CODE);
@@ -1539,19 +1648,28 @@ static void qy8_rst_expire(void *opaque)
 static uint64_t qy8_rst_read(void *opaque, hwaddr addr, unsigned size)
 {
     Qy8Rst *s = opaque;
+    uint32_t value;
 
     (void)size;
 
     switch (addr) {
     case 0:
-        return s->wtcnt;
+        value = s->wtcnt;
+        break;
     case 4:
-        return s->wtcsr;
+        value = s->wtcsr;
+        break;
     case 8:
-        return s->rst_wdt;
+        value = s->rst_wdt;
+        break;
+    case 12:
+        value = s->rstcr;
+        break;
     default:
-        return 0;
+        value = 0;
+        break;
     }
+    return value;
 }
 
 static void qy8_rst_reload(Qy8Rst *s)
@@ -1578,11 +1696,14 @@ static void qy8_rst_write(void *opaque, hwaddr addr, uint64_t val,
     if (size != 4) {
         return;
     }
-
     if (addr == 0 && (val >> 24) == 0x5A) {
         s->wtcnt = val & 0x00FFFFFF;
         if (s->wtcnt > s->wdt_period) {
             s->wdt_period = s->wtcnt;
+        }
+        /* A nonzero reload arms the one-shot reset path used by the updater. */
+        if (s->wtcnt != 0) {
+            s->wdt_reset_inhibited = false;
         }
         if (s->wtcsr & 0x80) {
             qy8_rst_reload(s);
@@ -1610,6 +1731,9 @@ static void qy8_rst_write(void *opaque, hwaddr addr, uint64_t val,
         if (s->wtcsr & 0x80) {
             qy8_rst_reload(s);
         }
+    } else if (addr == 12 && (val >> 16) == 0xA55A) {
+        s->rstcr = val & 0xFFFF;
+        s->wdt_reset_inhibited = (s->rstcr & 1) != 0;
     } else {
         qemu_log_mask(LOG_UNIMP,
                       "qy8.rst: unmodeled write offset=0x%"
@@ -1747,11 +1871,17 @@ OBJECT_DECLARE_SIMPLE_TYPE(Qy8MachineState, QY8_MACHINE)
 typedef struct Qy8BoardProperties {
     const char *name;           /* board= value, build prefix in lower case */
     bool tma616;
+    uint32_t gyro_offset;       /* ADC register of the gyro channel */
+    uint32_t gyro_zero;
+    uint32_t adc4_ant_off;      /* ADC channel 4 (+0x40), antenna power off */
+    uint32_t adc4_ant_on;       /* same, antenna power on */
 } Qy8BoardProperties;
 
 static const Qy8BoardProperties qy8_board_properties[] = {
-    { "g214", true },
-    { "g218", false },
+    /* G214 navdrv reads the same ADC channels as G218 (PROD driver type 2) */
+    { "g214", true, 0x030, 0x5000, 0x9000, 0x8000 },
+    /* G218 antenna check: (off - on) / 10 must be 0x54..0x3ba, here 410 */
+    { "g218", false, 0x030, 0x5000, 0x9000, 0x8000 },
 };
 
 /* string settings of the CAN TCU responder; index into tcu_ident[] */
@@ -1771,6 +1901,7 @@ struct Qy8MachineState {
     Qy8Hscif hscif0;
     DeviceState *micom;
     DeviceState *dispmicom;
+    ClarionMcanPanel *mcan_panel;   /* MCAN switch panel on the CAN model */
     DeviceState *ublox;
     DeviceState *motion_sensors;
     DeviceState *sdhi[QY8_NUM_SDHI];
@@ -1801,6 +1932,8 @@ struct Qy8MachineState {
     uint8_t dipsw;              /* boot mode, machine property */
     uint32_t du_spi;            /* DU GIC line, machine property */
     uint32_t du_dotclk;         /* DU dot clock in Hz; 0 = no clock */
+    bool du_dirty_tracking;
+    bool du_dirty_verify;
     bool micom_on;              /* built-in board MCU on SCIF4 */
     bool dispmicom_on;          /* built-in panel MCU on SCIF1 */
     bool gps_on;
@@ -1811,13 +1944,20 @@ struct Qy8MachineState {
     double gps_course;
     uint32_t speed_kmh;
     double yaw_rate;
+    bool tmu_slew_lost_ticks;
     bool i2c4_on;               /* opt-in bounded R-Car I2C4 model */
     bool i2c4_recorder_on;      /* opt-in I2C4 transaction recorder */
     bool tma460_on;             /* opt-in bounded TMA460 model */
     bool tma460_synthetic_profile_on; /* opt-in synthetic profile */
-    bool i2c_empty_on;          /* opt-in: I2C0..I2C2 with empty buses */
+    bool i2c_on;                /* I2C0..I2C2 controllers and buses */
+    bool dsp_stub_on;           /* tuner DSP stub, I2C0 0x1c */
+    bool video_stub_on;         /* video decoder stub, I2C0 0x44 */
+    bool tuner_stub_on;         /* tuner stubs, I2C1 0x60 and 0x61 */
+    bool usb_stub_on;           /* USB-side chip stub, I2C2 0x10 */
     char *board;                /* property value: "auto", "g214" or "g218" */
     const Qy8BoardProperties *board_properties; /* resolved in qy8_init() */
+    bool car_on;                /* built-in vehicle sub CPU on HSCIF0 */
+    DeviceState *car;
     bool reverse;               /* RV input, machine property */
     bool ignition;              /* IGN input, machine property */
     bool gpio_port10;           /* GPIO.dll input, BCTL DIPSW bit 10 */
@@ -2011,6 +2151,25 @@ static void qy8_resolve_board(Qy8MachineState *s, MachineState *machine)
                 s->board_properties->tma616 ? "TMA616" : "TMA460");
 }
 
+/* Chips the audio drivers poll; without an ACK they retry for minutes. */
+static void qy8_i2c_stubs(Qy8MachineState *s, I2CBus *bus[3])
+{
+    const struct { bool on; int ctl; uint8_t addr; } stub[] = {
+        { s->dsp_stub_on, 0, 0x1c },
+        { s->video_stub_on, 0, 0x44 },
+        { s->tuner_stub_on, 1, 0x60 },
+        { s->tuner_stub_on, 1, 0x61 },
+        { s->usb_stub_on, 2, 0x10 },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(stub); i++) {
+        if (stub[i].on) {
+            i2c_slave_create_simple(bus[stub[i].ctl], TYPE_CLARION_I2C_STUB,
+                                    stub[i].addr);
+        }
+    }
+}
+
 static bool qy8_has_tma616(Qy8MachineState *s)
 {
     return s->board_properties && s->board_properties->tma616;
@@ -2022,7 +2181,7 @@ static void qy8_bctl_set_inputs(Qy8MachineState *s)
     uint16_t *st = &s->bctl.reg[BCTL_STATUS >> 1];
 
     *st = (*st & ~(BCTL_ST_PKB | BCTL_ST_RV | BCTL_ST_PWR)) | BCTL_ST_ILL;
-    if (!s->ignition) {
+    if (s->ignition) {
         *st |= BCTL_ST_PWR;
     }
     if (!s->reverse) {
@@ -2035,13 +2194,53 @@ static bool qy8_ignition_get(Object *obj, Error **errp)
     return QY8_MACHINE(obj)->ignition;
 }
 
-/* GPIO.dll polls the active-low BCTL IGN bit. */
+/* BCTL bit 7 high is IGN ON: both QY8 firmwares log IGN ON with it set. */
 static void qy8_ignition_set(Object *obj, bool value, Error **errp)
 {
     Qy8MachineState *s = QY8_MACHINE(obj);
 
     s->ignition = value;
     qy8_bctl_set_inputs(s);
+}
+
+static bool qy8_car_get(Object *obj, Error **errp)
+{
+    return QY8_MACHINE(obj)->car_on;
+}
+
+static void qy8_car_set(Object *obj, bool value, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "car can only be set at startup");
+        return;
+    }
+    QY8_MACHINE(obj)->car_on = value;
+}
+
+/* Injected CAN frames no mailbox took go to the sub CPU the car sits behind. */
+static void qy8_can_rx_fallback(void *opaque, uint16_t id,
+                                const uint8_t *data, unsigned len)
+{
+    Qy8MachineState *s = opaque;
+
+    if (s->hscif0.scpu) {
+        clarion_qy8_car_external_rx(s->car, id, data, len);
+    }
+}
+
+/* The car model moved one of the inputs the head unit reads off the board. */
+static void qy8_car_inputs(void *opaque, bool ignition, bool reverse,
+                           unsigned speed_kmh)
+{
+    Qy8MachineState *s = opaque;
+
+    s->ignition = ignition;
+    s->reverse = reverse;
+    qy8_bctl_set_inputs(s);
+    s->speed_kmh = speed_kmh;
+    if (s->motion_sensors) {
+        clarion_motion_sensors_set_speed(s->motion_sensors, speed_kmh);
+    }
 }
 
 static bool qy8_gpio_port10_get(Object *obj, Error **errp)
@@ -2085,7 +2284,6 @@ static void qy8_tcu_set(Object *obj, bool value, Error **errp)
     s->tcu_on = value;
     s->tcu_auto_reply = value;
     s->tcu_state_reply = value ? 1 : -1;
-    s->ignition = value;
     s->gpio_port10 = value;
 }
 
@@ -2187,6 +2385,18 @@ static void qy8_add_ram(MemoryRegion *sysmem, MemoryRegion *mr,
 {
     memory_region_init_ram(mr, NULL, name, size, &error_fatal);
     memory_region_add_subregion(sysmem, base, mr);
+}
+
+static void qy8_mcan_inject(void *opaque, uint16_t id, const uint8_t *data,
+                            unsigned len)
+{
+    renesas_can_inject_frame(opaque, id, data, len);
+}
+
+static void qy8_mcan_hu_tx(void *opaque, uint32_t id, const uint8_t *data,
+                           unsigned dlc)
+{
+    clarion_mcan_panel_hu_frame(opaque, id, data, dlc);
 }
 
 static void qy8_init(MachineState *machine)
@@ -2368,8 +2578,14 @@ static void qy8_init(MachineState *machine)
     qdev_prop_set_bit(s->motion_sensors, "level-irq", true);
     qdev_prop_set_bit(s->motion_sensors, "a7-alias", false);
     qdev_prop_set_uint32(s->motion_sensors, "pulses-per-km", 5096);
-    qdev_prop_set_uint32(s->motion_sensors, "gyro-offset", 0x040);
-    qdev_prop_set_uint32(s->motion_sensors, "gyro-zero", 0x4000);
+    qdev_prop_set_uint32(s->motion_sensors, "gyro-offset",
+                         s->board_properties->gyro_offset);
+    qdev_prop_set_uint32(s->motion_sensors, "gyro-zero",
+                         s->board_properties->gyro_zero);
+    qdev_prop_set_uint32(s->motion_sensors, "adc4-ant-off",
+                         s->board_properties->adc4_ant_off);
+    qdev_prop_set_uint32(s->motion_sensors, "adc4-ant-on",
+                         s->board_properties->adc4_ant_on);
     qdev_prop_set_uint32(s->motion_sensors, "speed-kmh", s->speed_kmh);
     object_property_add_child(OBJECT(s), "motion-sensors",
                               OBJECT(s->motion_sensors));
@@ -2405,26 +2621,28 @@ static void qy8_init(MachineState *machine)
     }
 
     /*
-     * --- I2C0..I2C2: same limited controller model, buses EMPTY ---
+     * --- I2C0..I2C2: same limited controller model as I2C4 ---
      *
-     * Diagnostic mode: without a model, clients (tuner library, Usb.exe) wait
-     * 3000 ms for an interrupt on every transaction. An empty bus immediately
-     * returns NACK (MNR), its truthful response. Devices exist on the real
-     * board, so this is a fast failure in place of a slow one and is disabled
-     * by default. GIC IDs from OEMInterruptHandler are 99, 110, 108
+     * Without them, clients (tuner library, Usb.exe) wait 3000 ms for an
+     * interrupt on every transaction. An address with no device NACKs (MNR)
+     * at once. GIC IDs from OEMInterruptHandler are 99, 110, 108
      * (SPI = ID - 32).
      */
-    if (s->i2c_empty_on) {
+    if (s->i2c_on) {
         static const struct { hwaddr base; int spi; } ctl[] = {
             { 0xffc70000, 67 }, { 0xffc71000, 78 }, { 0xffc72000, 76 },
         };
+        I2CBus *bus[ARRAY_SIZE(ctl)];
+
         for (int i = 0; i < ARRAY_SIZE(ctl); i++) {
             DeviceState *d = qdev_new(TYPE_CLARION_RCAR_I2C4);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
             sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, ctl[i].base);
             sysbus_connect_irq(SYS_BUS_DEVICE(d), 0,
                                qdev_get_gpio_in(s->gic, ctl[i].spi));
+            bus[i] = I2C_BUS(qdev_get_child_bus(d, "i2c"));
         }
+        qy8_i2c_stubs(s, bus);
     }
 
     /* --- I2C4: bounded model; other controllers stay unmodeled ------------ */
@@ -2486,6 +2704,8 @@ static void qy8_init(MachineState *machine)
      */
     if (s->micom_on) {
         s->micom = qdev_new(TYPE_CLARION_MICOM);
+        /* stable path /machine/board-micom for qom-set inject */
+        object_property_add_child(OBJECT(s), "board-micom", OBJECT(s->micom));
         qdev_realize_and_unref(s->micom, NULL, &error_fatal);
     }
 
@@ -2504,6 +2724,8 @@ static void qy8_init(MachineState *machine)
         /* stable path /machine/panel-micom for injecting keys with qom-set */
         object_property_add_child(OBJECT(s), "panel-micom",
                                   OBJECT(s->dispmicom));
+        /* STATUS and ZERO EMISSION go to the MCAN switch panel below */
+        qdev_prop_set_bit(s->dispmicom, "can-key-input", true);
         qdev_realize_and_unref(s->dispmicom, NULL, &error_fatal);
     }
 
@@ -2562,6 +2784,7 @@ static void qy8_init(MachineState *machine)
     s->hscif0.idle = timer_new_ns(QEMU_CLOCK_VIRTUAL, qy8_hscif_idle_expire,
                                   &s->hscif0);
     s->hscif0.irq = qdev_get_gpio_in(s->gic, QY8_HSCIF_SPI);
+    s->hscif0.dmac = s->dmac;
     memory_region_init_io(&s->hscif0.mr, NULL, &qy8_hscif_ops, &s->hscif0,
                           "qy8.hscif0", QY8_HSCIF_SIZE);
     memory_region_add_subregion_overlap(sysmem, QY8_HSCIF_BASE,
@@ -2572,6 +2795,22 @@ static void qy8_init(MachineState *machine)
         qemu_chr_fe_set_handlers(&s->hscif0.chr, qy8_hscif_can_receive,
                                  qy8_hscif_receive, NULL, NULL,
                                  &s->hscif0, NULL, true);
+        if (s->car_on) {
+            warn_report("clarion-qy8: car=on ignored, HSCIF0 has a chardev");
+        }
+    }
+    /* the car model always exists for its properties; it idles unattached */
+    qdev_realize(s->car, NULL, &error_fatal);
+    if (s->car_on && !serial_hd(QY8_NUM_SCIF)) {
+        /* The sub CPU and the car behind it take the place of the chardev. */
+        DeviceState *scpu = qdev_new(TYPE_CLARION_SCPU);
+
+        qdev_prop_set_bit(scpu, "wait-ack", true);
+        clarion_scpu_set_tx(scpu, qy8_hscif_scpu_tx, &s->hscif0);
+        object_property_add_child(OBJECT(s), "car-scpu", OBJECT(scpu));
+        qdev_realize_and_unref(scpu, NULL, &error_fatal);
+        s->hscif0.scpu = scpu;
+        clarion_qy8_car_attach(s->car, scpu, qy8_car_inputs, s);
     }
 
     /* --- TMU --- */
@@ -2579,6 +2818,8 @@ static void qy8_init(MachineState *machine)
         Qy8TmuChan *c = &s->tmu.ch[i];
 
         c->irq = qdev_get_gpio_in(s->gic, QY8_TMU_SPI0 + i);
+        c->channel = i;
+        c->slew_lost_ticks = s->tmu_slew_lost_ticks;
         c->ptimer = ptimer_init(qy8_tmu_tick, c, PTIMER_POLICY_LEGACY);
         c->tcor = 0xffffffff;
     }
@@ -2616,6 +2857,7 @@ static void qy8_init(MachineState *machine)
     qy8_bctl_set_inputs(s);
     s->bctl.reg[BCTL_DIPSW >> 1] = (s->dipsw & 7) |
         (s->gpio_port10 ? BCTL_DIPSW_AUDIO_M : 0);
+    s->bctl.motion = s->motion_sensors;
     memory_region_init_io(&s->bctl.mr, NULL, &qy8_bctl_ops, &s->bctl,
                           "qy8.bctl", QY8_BCTL_SIZE);
     /* Overrides the sram1 window because the board uses the same CS. */
@@ -2671,6 +2913,8 @@ static void qy8_init(MachineState *machine)
     s->du = qdev_new(TYPE_CLARION_DU);
     qdev_set_id(s->du, g_strdup("qy8-du"), &error_fatal);
     qdev_prop_set_uint32(s->du, "dotclk", s->du_dotclk);
+    qdev_prop_set_bit(s->du, "dirty-tracking", s->du_dirty_tracking);
+    qdev_prop_set_bit(s->du, "dirty-verify", s->du_dirty_verify);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(s->du), &error_fatal);
     if (s->tma460 && qy8_has_tma616(s)) {
         clarion_tma616_bind_pointer_input(s->tma460, "qy8-du", &error_fatal);
@@ -2799,6 +3043,7 @@ static void qy8_init(MachineState *machine)
      */
     if (g_strcmp0(getenv("QY8_CAN"), "off") != 0) {
         s->can = qdev_new(TYPE_RENESAS_CAN);
+        renesas_can_set_rx_fallback(s->can, qy8_can_rx_fallback, s);
         object_property_set_bool(OBJECT(s->can), "tcu-auto-reply",
                                  s->tcu_auto_reply, &error_fatal);
         object_property_set_int(OBJECT(s->can), "tcu-state-reply",
@@ -2824,6 +3069,25 @@ static void qy8_init(MachineState *machine)
         sysbus_mmio_map(SYS_BUS_DEVICE(s->can), 0, QY8_CAN_BASE);
         sysbus_connect_irq(SYS_BUS_DEVICE(s->can), 0,
                            qdev_get_gpio_in(s->gic, QY8_CAN_SPI));
+
+        /*
+         * MCAN switch panel: the keys without a display-micom code. G214
+         * polls it on 0x601 and reads 0x681, G218 uses 0x603 / 0x683.
+         */
+        if (s->dispmicom) {
+            bool g218 = s->board_properties &&
+                        !strcmp(s->board_properties->name, "g218");
+
+            s->mcan_panel = clarion_mcan_panel_new(
+                g218 ? &clarion_mcan_panel_qy8_g218 :
+                       &clarion_mcan_panel_qy8_g214,
+                qy8_mcan_inject, s->can);
+            renesas_can_set_tx_listener(s->can, qy8_mcan_hu_tx,
+                                        s->mcan_panel);
+            clarion_dispmicom_set_can_key_sink(s->dispmicom,
+                                               clarion_mcan_panel_key,
+                                               s->mcan_panel);
+        }
     }
 
     /*
@@ -3347,14 +3611,54 @@ static void qy8_i2c4_recorder_set(Object *obj, bool value, Error **errp)
     QY8_MACHINE(obj)->i2c4_recorder_on = value;
 }
 
-static bool qy8_i2c_empty_get(Object *obj, Error **errp)
+static bool qy8_i2c_get(Object *obj, Error **errp)
 {
-    return QY8_MACHINE(obj)->i2c_empty_on;
+    return QY8_MACHINE(obj)->i2c_on;
 }
 
-static void qy8_i2c_empty_set(Object *obj, bool value, Error **errp)
+static void qy8_i2c_set(Object *obj, bool value, Error **errp)
 {
-    QY8_MACHINE(obj)->i2c_empty_on = value;
+    QY8_MACHINE(obj)->i2c_on = value;
+}
+
+static bool qy8_dsp_stub_get(Object *obj, Error **errp)
+{
+    return QY8_MACHINE(obj)->dsp_stub_on;
+}
+
+static void qy8_dsp_stub_set(Object *obj, bool value, Error **errp)
+{
+    QY8_MACHINE(obj)->dsp_stub_on = value;
+}
+
+static bool qy8_video_stub_get(Object *obj, Error **errp)
+{
+    return QY8_MACHINE(obj)->video_stub_on;
+}
+
+static void qy8_video_stub_set(Object *obj, bool value, Error **errp)
+{
+    QY8_MACHINE(obj)->video_stub_on = value;
+}
+
+static bool qy8_tuner_stub_get(Object *obj, Error **errp)
+{
+    return QY8_MACHINE(obj)->tuner_stub_on;
+}
+
+static void qy8_tuner_stub_set(Object *obj, bool value, Error **errp)
+{
+    QY8_MACHINE(obj)->tuner_stub_on = value;
+}
+
+static bool qy8_usb_stub_get(Object *obj, Error **errp)
+{
+    return QY8_MACHINE(obj)->usb_stub_on;
+}
+
+static void qy8_usb_stub_set(Object *obj, bool value, Error **errp)
+{
+    QY8_MACHINE(obj)->usb_stub_on = value;
 }
 
 static bool qy8_tma460_get(Object *obj, Error **errp)
@@ -3392,6 +3696,27 @@ static char *qy8_shcore_get(Object *obj, Error **errp)
     return g_strdup(QY8_MACHINE(obj)->shcore_mode);
 }
 
+static char *qy8_tmu_lost_ticks_get(Object *obj, Error **errp)
+{
+    Qy8MachineState *s = QY8_MACHINE(obj);
+
+    return g_strdup(s->tmu_slew_lost_ticks ? "slew" : "discard");
+}
+
+static void qy8_tmu_lost_ticks_set(Object *obj, const char *value,
+                                  Error **errp)
+{
+    Qy8MachineState *s = QY8_MACHINE(obj);
+
+    if (strcmp(value, "slew") && strcmp(value, "discard")) {
+        error_setg(errp,
+                   "invalid tmu-lost-ticks '%s' (expected slew or discard)",
+                   value);
+        return;
+    }
+    s->tmu_slew_lost_ticks = !strcmp(value, "slew");
+}
+
 static void qy8_shcore_set(Object *obj, const char *value, Error **errp)
 {
     Qy8MachineState *s = QY8_MACHINE(obj);
@@ -3420,9 +3745,16 @@ static void qy8_g2d_log_set(Object *obj, const char *value, Error **errp)
     s->g2d_log = g_strdup(value);
 }
 
+/* car-<name> on the machine is <name> on the car model */
+static const char *const qy8_car_props[] = {
+    "soc", "range", "ready", "gear", "speed", "power", "odo", "plugged",
+    "charging", "mode", "timer1", "timer2", "timer3", "timer4",
+};
+
 static void qy8_machine_instance_init(Object *obj)
 {
     Qy8MachineState *s = QY8_MACHINE(obj);
+    unsigned i;
 
     s->render = g_strdup("cpu");
     s->render_lib = g_strdup("");
@@ -3437,6 +3769,13 @@ static void qy8_machine_instance_init(Object *obj)
     s->tcu_chardev = g_strdup("tcu");
     s->tcu_netdev = g_strdup("");
     s->tcu_on = true;
+    s->car_on = true;
+    s->tmu_slew_lost_ticks = true;
+    object_property_add_str(obj, "tmu-lost-ticks", qy8_tmu_lost_ticks_get,
+                            qy8_tmu_lost_ticks_set);
+    object_property_set_description(obj, "tmu-lost-ticks",
+        "TMU overflow policy: replay coalesced overflows (slew, default) "
+        "or discard");
     object_property_add_bool(obj, "tcu", qy8_tcu_get, qy8_tcu_set);
     object_property_set_description(obj, "tcu",
         "attach the Sierra CDC ACM TCU modem (default on)");
@@ -3524,6 +3863,7 @@ static void qy8_machine_instance_init(Object *obj)
      * without extra machine options. Zero disables frame ticks.
      */
     s->du_dotclk = 33333333;
+    s->du_dirty_tracking = true;
     object_property_add_uint32_ptr(obj, "du-dotclk", &s->du_dotclk,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_set_description(obj, "du-dotclk",
@@ -3538,6 +3878,20 @@ static void qy8_machine_instance_init(Object *obj)
                              qy8_ignition_set);
     object_property_set_description(obj, "ignition",
         "ignition input (IGN), on by default with the built-in TCU");
+
+    object_property_add_bool(obj, "car", qy8_car_get, qy8_car_set);
+    object_property_set_description(obj, "car",
+        "built-in vehicle sub CPU on HSCIF0 (V-CAN: charge, range, gear, "
+        "speed, power), on by default; a chardev on HSCIF0 takes its place");
+    s->car = qdev_new(TYPE_CLARION_QY8_CAR);
+    object_property_add_child(obj, "car-model", OBJECT(s->car));
+    object_unref(OBJECT(s->car));
+    for (i = 0; i < ARRAY_SIZE(qy8_car_props); i++) {
+        g_autofree char *name = g_strdup_printf("car-%s", qy8_car_props[i]);
+
+        object_property_add_alias(obj, name, OBJECT(s->car),
+                                  qy8_car_props[i]);
+    }
 
     object_property_add_bool(obj, "gpio-port10", qy8_gpio_port10_get,
                              qy8_gpio_port10_set);
@@ -3622,12 +3976,36 @@ static void qy8_machine_instance_init(Object *obj)
     object_property_set_description(obj, "i2c4-recorder",
         "opt-in transaction recorder on I2C4 address 0x24");
 
-    s->i2c_empty_on = false;
-    object_property_add_bool(obj, "i2c-empty", qy8_i2c_empty_get,
-                             qy8_i2c_empty_set);
-    object_property_set_description(obj, "i2c-empty",
-        "opt-in diagnostic mode: I2C0..I2C2 with empty buses (NACK instead "
-        "of a 3-second timeout)");
+    s->i2c_on = true;
+    object_property_add_bool(obj, "i2c", qy8_i2c_get, qy8_i2c_set);
+    object_property_set_description(obj, "i2c",
+        "I2C0..I2C2 controllers and buses (on by default; off leaves them "
+        "unmodeled)");
+
+    s->dsp_stub_on = true;
+    object_property_add_bool(obj, "dsp-stub", qy8_dsp_stub_get,
+                             qy8_dsp_stub_set);
+    object_property_set_description(obj, "dsp-stub",
+        "Register-file stub for the tuner DSP, I2C0 0x1c (requires i2c=on)");
+
+    s->video_stub_on = true;
+    object_property_add_bool(obj, "video-stub", qy8_video_stub_get,
+                             qy8_video_stub_set);
+    object_property_set_description(obj, "video-stub",
+        "Register-file stub for the video decoder, I2C0 0x44 (requires i2c=on)");
+
+    s->tuner_stub_on = true;
+    object_property_add_bool(obj, "tuner-stub", qy8_tuner_stub_get,
+                             qy8_tuner_stub_set);
+    object_property_set_description(obj, "tuner-stub",
+        "Register-file stubs for the tuners, I2C1 0x60 and 0x61 "
+        "(requires i2c=on)");
+
+    s->usb_stub_on = true;
+    object_property_add_bool(obj, "usb-stub", qy8_usb_stub_get,
+                             qy8_usb_stub_set);
+    object_property_set_description(obj, "usb-stub",
+        "Register-file stub for the USB-side chip, I2C2 0x10 (requires i2c=on)");
 
     s->tma460_on = true;
     object_property_add_bool(obj, "tma460", qy8_tma460_get,
@@ -3669,6 +4047,17 @@ static void qy8_machine_class_init(ObjectClass *oc, const void *data)
         ARM_CPU_TYPE_NAME("cortex-a9"),
         NULL
     };
+
+    object_class_property_add_bool_ptr(
+        oc, "du-dirty-tracking", offsetof(Qy8MachineState, du_dirty_tracking),
+        OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "du-dirty-tracking",
+        "Track DU framebuffer RAM changes (default on)");
+    object_class_property_add_bool_ptr(
+        oc, "du-dirty-verify", offsetof(Qy8MachineState, du_dirty_verify),
+        OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "du-dirty-verify",
+        "Compare DU incremental output against a full frame (default off)");
 
     mc->desc = "Clarion QY8XXX head unit (Renesas R8A7778, WinCE)";
     mc->init = qy8_init;
