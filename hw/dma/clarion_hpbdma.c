@@ -324,6 +324,14 @@ static hwaddr hpb_module_addr(ClarionHpbDmaState *s, int ch)
     if (s->qy7_mode && (ch == 8 || ch == 9)) {
         return 0xffe4c030;
     }
+    /*
+     * QY7 wavessi1/2.dll play on channel 12 (SSI1) and 13 (SSI2), registry
+     * PLAY_CH; the module side is the channel's SSITDR. The voice sink
+     * (clarion-hpbif) attaches under these addresses and paces the channel.
+     */
+    if (s->qy7_mode && (ch == 12 || ch == 13)) {
+        return ch == 12 ? CLARION_QY7_SSI1_TDR : CLARION_QY7_SSI2_TDR;
+    }
     /* The HPBIF3 row is a QY8 finding; QY7 keeps its old lookup. */
     if (s->qy7_mode && ch == 31) {
         return HPB_NO_MODULE;
