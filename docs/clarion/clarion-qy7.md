@@ -187,6 +187,25 @@ machine property:
 
 `-trace clarion_hpbdma_block` logs every DMA block on channels 12 and 13.
 
+Two more parts of the driver's stop and restart sequence are modelled:
+
+- `module_txstop` writes DQEND while the last set is still playing, masks
+  the channel in DINTMR and then requires the channel's end bit in DINTSR
+  (`dmac_IsFinished`), else it logs `module_txstop: error DMAC Finished`
+  and `ERR_MDL_WAVEDEV`. On DQEND the rest of the set is sent at once and
+  the end bit is set without raising the interrupt, which the driver's
+  interrupt thread would otherwise take first.
+- After each sound the driver resets its SSI through the register at
+  `0xffcc0024` (`g_pRST_RegBase`, the block that also holds the watchdog):
+  it sets the unit's bit (`0x800` SSI1, `0x400` SSI2), sleeps 50 ms and
+  logs `module_reset failure!` unless the bit reads back set. The machine
+  keeps the written value there.
+
+Checked with a `QY7200ND` NAND dump: on an EU 2011 card (recorded GID
+voice) a route in London plays "Proceed to the highlighted route, starting
+route guidance to your destination." On a US 2011 card the chime before each
+prompt plays, but the text-to-speech phrase after it does not (not resolved).
+
 ## Front-panel keys
 
 QEMU key-down and key-up events become command `0x34` frames. The high bit in

@@ -621,12 +621,17 @@ void clarion_hpbdma_module_poke(DeviceState *dev, hwaddr periph_addr)
     hpb_service_module(CLARION_HPBDMA(dev), periph_addr);
 }
 
-/* Memory to a module that paces the channel: the voice port. */
+/*
+ * Memory to a module that paces the channel: the voice port (QY8 HPBIF3,
+ * QY7 SSI1/SSI2). On QY7 the WinCE wave driver ends a sound the same way;
+ * without the end interrupt of the short last set, module_txstop reports
+ * "error DMAC Finished" and the voice locks up (ERR_MDL_WAVEDEV).
+ */
 static bool hpb_chan_paced(ClarionHpbDmaState *s, int ch)
 {
     ClarionHpbChan *c = &s->ch[ch];
 
-    return !s->qy7_mode && (c->dcr & DCR_DMDL) && !(c->dcr & DCR_SMDL) &&
+    return (c->dcr & DCR_DMDL) && !(c->dcr & DCR_SMDL) &&
            hpb_module_find(s, hpb_module_addr(s, ch));
 }
 
@@ -652,7 +657,17 @@ static void hpb_chan_end(ClarionHpbDmaState *s, int ch)
         }
         trace_clarion_hpbdma_block(ch, c->plane, c->sar[c->plane],
                                    c->tcr[c->plane], c->hash);
-        hpb_chan_complete(s, ch);
+        if (s->qy7_mode) {
+            /*
+             * QY7 wavessi1/2.dll (module_txstop) masks the channel in
+             * DINTMR right after DQEND and then expects the end bit in
+             * DINTSR (dmac_IsFinished). Raising the interrupt now would let
+             * the driver's interrupt thread take the bit first.
+             */
+            s->dintsr[ch / 32] |= 1u << (ch % 32);
+        } else {
+            hpb_chan_complete(s, ch);
+        }
     }
     c->active = false;
     c->next_requested = false;

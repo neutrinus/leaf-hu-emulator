@@ -205,6 +205,37 @@ static const MemoryRegionOps qy7_ssi_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+/*
+ * Module reset register of the SSI units. SSI_Init maps "g_pRST_RegBase" at
+ * phys 0xffcc0000 (the block that also holds the watchdog) and uses +0x24.
+ * module_reset sets the SSI's bit (0x800 SSI1, 0x400 SSI2, 0x1000 SSI0),
+ * sleeps 50 ms and reports "module_reset failure!" unless the bit reads back
+ * set; then it clears it. The driver resets its SSI after every sound, so
+ * without this the voice stops after the first chime. The register is a
+ * plain read-back latch; no reset is modelled.
+ */
+#define QY7_SSI_RST     0xffcc0024
+
+static uint32_t qy7_ssi_rst;
+
+static uint64_t qy7_rst_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return qy7_ssi_rst;
+}
+
+static void qy7_rst_write(void *opaque, hwaddr addr, uint64_t val,
+                          unsigned size)
+{
+    qy7_ssi_rst = val;
+}
+
+static const MemoryRegionOps qy7_rst_ops = {
+    .read = qy7_rst_read,
+    .write = qy7_rst_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 /* One voice sink per SSI channel, over its SSITDR (P4 and area-7 alias). */
 static void qy7_ssi_sink(MachineState *machine, DeviceState *dmac,
                          MemoryRegion *ssi, MemoryRegion *ssi_a7,
@@ -1090,6 +1121,17 @@ static void qy7_init(MachineState *machine)
                      "clarion-qy7-ssi2");
         memory_region_add_subregion(sysmem, QY7_SSI_BASE, ssi);
         memory_region_add_subregion(sysmem, A7ADDR(QY7_SSI_BASE), ssi_a7);
+    }
+    {
+        /* Over the watchdog block, which does not decode +0x24. */
+        MemoryRegion *rst = g_new0(MemoryRegion, 1);
+        MemoryRegion *rst_a7 = g_new0(MemoryRegion, 1);
+
+        memory_region_init_io(rst, NULL, &qy7_rst_ops, NULL, "qy7.ssi-rst", 4);
+        memory_region_add_subregion_overlap(sysmem, QY7_SSI_RST, rst, 1);
+        memory_region_init_alias(rst_a7, NULL, "qy7.ssi-rst-a7", rst, 0, 4);
+        memory_region_add_subregion_overlap(sysmem, A7ADDR(QY7_SSI_RST),
+                                            rst_a7, 1);
     }
     tmu012_init_with_lost_tick_policy(
                 sysmem, 0xffd80000,

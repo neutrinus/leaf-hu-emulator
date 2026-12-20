@@ -30,6 +30,11 @@
 
 #define DCR_32BIT_TO_MODULE     ((2 << 8) | (1 << 5) | 2)
 #define DCMDR_DMEN              1
+#define DCMDR_DQEND             4
+#define DSTPR_DMSTP             1
+#define HPB_DSTPR(n)    (HPB_CH(n) + 0x30)
+#define SSI_RST         0xFFCC0024
+#define SSI_RST_A7      0x1FCC0024
 #define BLOCK                   4096
 #define MS                      1000000LL
 
@@ -100,6 +105,41 @@ static void test_ssisr_idle(void)
         g_assert_cmphex(qtest_readl(qts, base + SSISR) & SSISR_IDLE, ==,
                         SSISR_IDLE);
     }
+    qtest_quit(qts);
+}
+
+/* module_reset: the SSI's reset bit must read back set, then clear. */
+static void test_reset_latch(void)
+{
+    QTestState *qts = start(",audiodev=snd0 -audiodev none,id=snd0");
+
+    qtest_writel(qts, SSI_RST_A7, 0x800);
+    g_assert_cmphex(qtest_readl(qts, SSI_RST_A7) & 0x800, ==, 0x800);
+    g_assert_cmphex(qtest_readl(qts, SSI_RST) & 0x800, ==, 0x800);
+    qtest_writel(qts, SSI_RST_A7, 0);
+    g_assert_cmphex(qtest_readl(qts, SSI_RST), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * module_txstop: DQEND while a set is still playing, then DMSTP. The rest of
+ * the set is sent and its end bit is left in DINTSR for dmac_IsFinished.
+ */
+static void test_dqend(void)
+{
+    QTestState *qts = start(",audiodev=snd0 -audiodev none,id=snd0");
+
+    send_block(qts, 12, SSI_A7_BASE + 0x10000 + SSITDR, BLOCK);
+    qtest_clock_step(qts, 50 * MS);
+    g_assert_cmpuint(qtest_readl(qts, HPB_DTCSR(12)), >, 0);
+    g_assert(!(qtest_readl(qts, HPB_QY7_DINTSR) & (1u << 12)));
+    qtest_writel(qts, HPB_DCMDR(12), DCMDR_DQEND);
+    g_assert_cmpuint(qtest_readl(qts, HPB_DTCSR(12)), ==, 0);
+    g_assert(qtest_readl(qts, HPB_QY7_DINTSR) & (1u << 12));
+    qtest_writel(qts, HPB_DSTPR(12), DSTPR_DMSTP);
+    g_assert(qtest_readl(qts, HPB_QY7_DINTSR) & (1u << 12));
+    qtest_writel(qts, HPB_QY7_DTE0, 1u << 12);
+    g_assert(!(qtest_readl(qts, HPB_QY7_DINTSR) & (1u << 12)));
     qtest_quit(qts);
 }
 
@@ -185,6 +225,8 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     flash_path = make_flash();
     qtest_add_func("/clarion-qy7-ssi/ssisr-idle", test_ssisr_idle);
+    qtest_add_func("/clarion-qy7-ssi/reset-latch", test_reset_latch);
+    qtest_add_func("/clarion-qy7-ssi/dqend", test_dqend);
     qtest_add_func("/clarion-qy7-ssi/paced", test_paced);
     qtest_add_func("/clarion-qy7-ssi/rate-override", test_rate_override);
     qtest_add_func("/clarion-qy7-ssi/wav", test_wav);
