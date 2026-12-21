@@ -698,9 +698,12 @@ static void hpb_chan_start(ClarionHpbDmaState *s, int ch, bool next)
      * An idle channel reports NDP0 in DSTSR, so on QY8 it starts on set 0
      * with or without DNXT. The WinCE sound driver fills both planes and
      * starts with DMEN | DNXT; starting on plane 1 played its second buffer
-     * first. QY7 keeps the old rule.
+     * first. QY7 keeps the old rule, except for the paced voice channels:
+     * wavessi1/2.dll write both sets, start with DMEN | DNXT and refill set 0
+     * at the first interrupt, so starting on set 1 had the driver rewrite the
+     * set being played and every buffer began with a jump.
      */
-    if (s->qy7_mode && (c->dcr & DCR_DIP) && next) {
+    if (s->qy7_mode && (c->dcr & DCR_DIP) && next && !hpb_chan_paced(s, ch)) {
         plane = c->plane ^ 1;
     }
     hpb_chan_load_plane(s, ch, plane);

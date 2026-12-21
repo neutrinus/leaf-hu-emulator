@@ -15,6 +15,10 @@
 #define HPB_DSAR0(n)    (HPB_CH(n) + 0x00)
 #define HPB_DDAR0(n)    (HPB_CH(n) + 0x04)
 #define HPB_DTCR0(n)    (HPB_CH(n) + 0x08)
+#define HPB_DSAR1(n)    (HPB_CH(n) + 0x0C)
+#define HPB_DDAR1(n)    (HPB_CH(n) + 0x10)
+#define HPB_DTCR1(n)    (HPB_CH(n) + 0x14)
+#define HPB_DSASR(n)    (HPB_CH(n) + 0x18)
 #define HPB_DTCSR(n)    (HPB_CH(n) + 0x20)
 #define HPB_DCR(n)      (HPB_CH(n) + 0x28)
 #define HPB_DCMDR(n)    (HPB_CH(n) + 0x2C)
@@ -29,7 +33,9 @@
 #define SSISR_IDLE      ((1u << 25) | (1u << 24) | 1u)
 
 #define DCR_32BIT_TO_MODULE     ((2 << 8) | (1 << 5) | 2)
+#define DCR_WAVESSI             0x00051222  /* CT | DIP, as wavessi1.dll */
 #define DCMDR_DMEN              1
+#define DCMDR_DNXT              2
 #define DCMDR_DQEND             4
 #define DSTPR_DMSTP             1
 #define HPB_DSTPR(n)    (HPB_CH(n) + 0x30)
@@ -143,6 +149,33 @@ static void test_dqend(void)
     qtest_quit(qts);
 }
 
+/*
+ * wavessi1/2.dll fill both sets, start with DMEN | DNXT and refill set 0 at
+ * the first interrupt, so playback must begin with set 0.
+ */
+static void test_two_sets(void)
+{
+    QTestState *qts = start(",audiodev=snd0 -audiodev none,id=snd0");
+    uint32_t tdr = SSI_A7_BASE + 0x10000 + SSITDR;
+    uint32_t sasr;
+
+    qtest_writel(qts, HPB_QY7_DTE0, 1u << 12);
+    qtest_writel(qts, HPB_DSAR0(12), RAM_BUF);
+    qtest_writel(qts, HPB_DDAR0(12), tdr);
+    qtest_writel(qts, HPB_DTCR0(12), BLOCK);
+    qtest_writel(qts, HPB_DSAR1(12), RAM_BUF + BLOCK * 4);
+    qtest_writel(qts, HPB_DDAR1(12), tdr);
+    qtest_writel(qts, HPB_DTCR1(12), BLOCK);
+    qtest_writel(qts, HPB_DCR(12), DCR_WAVESSI);
+    qtest_writel(qts, HPB_DCMDR(12), DCMDR_DMEN | DCMDR_DNXT);
+    qtest_clock_step(qts, 50 * MS);
+    sasr = qtest_readl(qts, HPB_DSASR(12));
+    g_assert_cmphex(sasr, >, RAM_BUF);
+    g_assert_cmphex(sasr, <, RAM_BUF + BLOCK * 4);
+    qtest_writel(qts, HPB_DCMDR(12), DCMDR_DQEND);
+    qtest_quit(qts);
+}
+
 static void test_paced(void)
 {
     QTestState *qts = start(",audiodev=snd0 -audiodev none,id=snd0");
@@ -227,6 +260,7 @@ int main(int argc, char **argv)
     qtest_add_func("/clarion-qy7-ssi/ssisr-idle", test_ssisr_idle);
     qtest_add_func("/clarion-qy7-ssi/reset-latch", test_reset_latch);
     qtest_add_func("/clarion-qy7-ssi/dqend", test_dqend);
+    qtest_add_func("/clarion-qy7-ssi/two-sets", test_two_sets);
     qtest_add_func("/clarion-qy7-ssi/paced", test_paced);
     qtest_add_func("/clarion-qy7-ssi/rate-override", test_rate_override);
     qtest_add_func("/clarion-qy7-ssi/wav", test_wav);

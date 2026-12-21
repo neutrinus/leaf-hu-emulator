@@ -187,6 +187,11 @@ machine property:
 
 `-trace clarion_hpbdma_block` logs every DMA block on channels 12 and 13.
 
+The driver writes both DMA sets, starts with `DMEN | DNXT` and refills set 0
+at the first interrupt, so the voice channels start on set 0. Starting on
+set 1, as the other QY7 channels do, had the driver rewrite the set being
+played, and every 4096-frame buffer began with an audible click.
+
 Two more parts of the driver's stop and restart sequence are modelled:
 
 - `module_txstop` writes DQEND while the last set is still playing, masks
@@ -203,8 +208,11 @@ Two more parts of the driver's stop and restart sequence are modelled:
 
 Checked with a `QY7200ND` NAND dump: on an EU 2011 card (recorded GID
 voice) a route in London plays "Proceed to the highlighted route, starting
-route guidance to your destination." On a US 2011 card the chime before each
-prompt plays, but the text-to-speech phrase after it does not (not resolved).
+route guidance to your destination." On a US 2011 card, with SRAM area 0
+(`0x400000`-`0x45ffff`) erased, the route in Louisville is spoken with the
+street names from text-to-speech ("Left turn at the end of the road onto
+East Chestnut Street"). With the user settings that NAND dump carried, the
+same card played only the chime before each prompt.
 
 ## Front-panel keys
 
