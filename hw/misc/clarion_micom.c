@@ -96,6 +96,8 @@ struct ClarionMicomState {
     bool generic_reply;
     uint8_t generic_reply_subcode;
     bool dsp_init;
+    bool audio_sources;
+    uint8_t tuner_la;           /* tuner bus address the HU talks to; 0 = none */
 };
 
 /* --- frame construction ------------------------------------------------ */
@@ -282,12 +284,97 @@ static void micom_gpio_reply(ClarionMicomState *s, const uint8_t *arg,
     micom_queue(s, rsp, sizeof(rsp));
 }
 
+/*
+ * QY7 audio sources (SYNTHETIC replies, frames decoded from the HU side).
+ *
+ * A bezel source key (FM-AM, XM, CD-AUX) reaches SystemCC.dll as
+ * AudioSourceSelectCategory(n) (0x02A83FAC stores n + 1), and its ModeKey
+ * thread sends IOCTL_CEN_REQ_MODE_KEY (0x800D200C) to anwdrv.dll, which puts
+ * "20 71 00 00 00 00 1a <n + 1>" on this link. The real micom then switches
+ * the source and reports it with a CeNet system information frame (handler
+ * anwdrv 0x03E134BC: DATA[5] = mode LA, DATA[9] = interrupt LA, DATA[11] =
+ * interrupt parameter). SystemCC maps the LA to the screen resource
+ * (table 0x02A73BA0: 0x27 -> 0x82000001 RDS, 0x67 -> 0x82000002 RBDS,
+ * 0x07 -> 0x82000004 radio, 0x77 -> 0x82000003 XM).
+ *
+ * Category 1 is the tuner: with LA 0x27 or 0x67 current, the FM-AM key
+ * (MCAN code 0x23) opens AvFMAMMain instead of sending a mode key; with
+ * LA 0x77 current the XM key (0x3e) does the same, so category 3 is XM.
+ * The other categories (codes 0x48, 0x2c, 0x2b, 0x47) are left unanswered:
+ * which of them is CD-AUX is not established.
+ *
+ * The tuner LA is the one the HU addresses (EU Audio.exe 0x27, USA 0x67,
+ * plain radio 0x07). Its status frame (anwdrv CRds/CRbds: DATA[8] high nibble
+ * = band, 1 = FM; DATA[10..11] BCD frequency; DATA[13..20] station name)
+ * starts at 87.50 MHz with an empty name; the real tuner raster is in the
+ * micom and is not modelled.
+ */
+#define MICOM_LA_SELF       0x71
+#define MICOM_LA_RADIO      0x07
+#define MICOM_LA_RDS        0x27
+#define MICOM_LA_RBDS       0x67
+#define MICOM_LA_XM         0x77
+#define MICOM_MODE_KEY      0x1a
+
+static void micom_sysinfo(ClarionMicomState *s, uint8_t la)
+{
+    const uint8_t frame[] = {
+        0x40, 0x00, MICOM_LA_SELF, 0x00, 0x00, la, 0x00, 0xff,
+        0xff, 0xff, 0x30, 0xff, 0x00, 0x00, 0x00, 0x00
+    };
+
+    micom_queue(s, frame, sizeof(frame));
+}
+
+static void micom_tuner_status(ClarionMicomState *s, uint8_t la)
+{
+    const uint8_t frame[] = {
+        0x70, la, MICOM_LA_SELF, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x10, 0x00, 0x08, 0x75, 0x0f, 0x20, 0x20, 0x20,
+        0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00
+    };
+
+    micom_queue(s, frame, sizeof(frame));
+}
+
+static const char *micom_audio_source(ClarionMicomState *s,
+                                      const uint8_t *data, unsigned len)
+{
+    if (len < 3 || data[1] != MICOM_LA_SELF) {
+        return NULL;
+    }
+    if (data[2] == MICOM_LA_RADIO || data[2] == MICOM_LA_RDS ||
+        data[2] == MICOM_LA_RBDS) {
+        s->tuner_la = data[2];
+        return NULL;
+    }
+    if (len < 8 || data[0] != 0x20 || data[2] != 0x00 ||
+        data[6] != MICOM_MODE_KEY) {
+        return NULL;
+    }
+    switch (data[7]) {
+    case 2:                                 /* category 1: FM-AM */
+        if (!s->tuner_la) {
+            return "mode-key-no-tuner";
+        }
+        micom_tuner_status(s, s->tuner_la);
+        micom_sysinfo(s, s->tuner_la);
+        return "mode-key-tuner";
+    case 4:                                 /* category 3: XM */
+        micom_sysinfo(s, MICOM_LA_XM);
+        return "mode-key-xm";
+    default:
+        return "mode-key-unknown";
+    }
+}
+
 static void micom_frame(ClarionMicomState *s)
 {
     const uint8_t *data = s->body + 1;
     unsigned len = s->body_len ? s->body_len - 1 : 0;
     uint8_t cmd, sub, ack[2];
     const char *action = "ack-only";
+    const char *src_action;
 
     if (s->body_len && s->body[0] != len) {
         qemu_log_mask(LOG_GUEST_ERROR, "clarion-micom: LEN %u does not match "
@@ -339,6 +426,9 @@ static void micom_frame(ClarionMicomState *s)
                !memcmp(data, cmd_60_3f, sizeof(cmd_60_3f))) {
         action = "reply-10-3f";
         micom_queue(s, rsp_10_3f, sizeof(rsp_10_3f));
+    } else if (s->audio_sources &&
+               (src_action = micom_audio_source(s, data, len))) {
+        action = src_action;
     } else if (s->generic_reply && len >= sizeof(cmd_gpio) + 2 &&
                !memcmp(data, cmd_gpio, sizeof(cmd_gpio))) {
         action = "gpio";
@@ -490,6 +580,7 @@ static void clarion_micom_reset_hold(Object *obj, ResetType type)
     s->handshake_done = false;
     s->handshake_count = 0;
     s->cenet_antitheft_release_sent = false;
+    s->tuner_la = 0;
 }
 
 static void clarion_micom_realize(DeviceState *dev, Error **errp)
@@ -510,6 +601,8 @@ static const Property clarion_micom_props[] = {
     DEFINE_PROP_BOOL("cenet-antitheft-release", ClarionMicomState,
                      cenet_antitheft_release, false),
     DEFINE_PROP_BOOL("dsp-init", ClarionMicomState, dsp_init, true),
+    DEFINE_PROP_BOOL("audio-sources", ClarionMicomState,
+                     audio_sources, false),
 };
 
 static void clarion_micom_class_init(ObjectClass *klass, const void *data)
