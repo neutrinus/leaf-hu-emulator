@@ -668,18 +668,25 @@ static const DispKeyMap disp_key_map[] = {
     { KEY_KPENTER,     NO_CODE, false, 0x21,    0x10 },     /* TUNE press */
     { KEY_C,           NO_CODE, false, 0x01,    0x13 },     /* CAMERA */
     { KEY_A,           NO_CODE, false, 0x03,    0x30 },     /* AUDIO */
-    { KEY_LEFTBRACE,   NO_CODE, false, 0x31,    0x00 },     /* SEEK back */
-    { KEY_RIGHTBRACE,  NO_CODE, false, 0x32,    0x20 },     /* SEEK forward */
+    { KEY_LEFTBRACE,   0x37,    true,  0x31,    0x00 },     /* SEEK back */
+    { KEY_RIGHTBRACE,  0x38,    true,  0x32,    0x20 },     /* SEEK forward */
     { KEY_F1,          NO_CODE, false, 0x13,    0x01 },     /* MENU */
     { KEY_F2,          NO_CODE, false, 0x30,    0x03 },     /* BACK */
     { KEY_F3,          NO_CODE, false, 0x20,    0x31 },     /* DAY/NIGHT */
     { KEY_F4,          NO_CODE, false, 0x00,    0x32 },     /* MAP */
     { KEY_F5,          NO_CODE, false, 0x01,    0x13 },     /* CAMERA */
     { KEY_F6,          NO_CODE, false, 0x03,    0x30 },     /* AUDIO */
-    { KEY_F7,          NO_CODE, false, 0x31,    0x00 },     /* SEEK back */
-    { KEY_F8,          NO_CODE, false, 0x32,    0x20 },     /* SEEK forward */
+    { KEY_F7,          0x37,    true,  0x31,    0x00 },     /* SEEK back */
+    { KEY_F8,          0x38,    true,  0x32,    0x20 },     /* SEEK forward */
     { KEY_F9,          NO_CODE, false, 0x21,    0x10 },     /* TUNE press */
+    /* QY7 bezel keys that exist only on the MCAN switch panel */
+    { KEY_F,           0x23,    true,  NO_CODE, NO_CODE },  /* FM-AM */
+    { KEY_X,           0x3e,    true,  NO_CODE, NO_CODE },  /* XM */
+    { KEY_EQUAL,       0x49,    true,  NO_CODE, NO_CODE },  /* VOL + */
+    { KEY_MINUS,       0x4a,    true,  NO_CODE, NO_CODE },  /* VOL - */
 };
+/* disp_key_event keeps one key_down_mask bit per row */
+QEMU_BUILD_BUG_ON(ARRAY_SIZE(disp_key_map) > 32);
 
 /*
  * Rotary knobs from the host keyboard (on profiles with knobs_modelled=true):

@@ -186,9 +186,10 @@ inference from the panel photo.
 
 MENU, MAP/VOICE, STATUS and Zero Emission also arrive over the vehicle CAN
 bus as MCAN `PUSH_SW` frames; see
-[Verified MCAN PUSH_SW routes](#verified-mcan-push_sw-routes). Codes for
-TUNE/SEEK/CH, FM-AM, XM, CD-AUX, VOL+/VOL−, CAMERA, and OPEN/TILT have
-not been established. Do not infer codes for them from their labels.
+[Verified MCAN routes](#verified-mcan-routes), which also lists the
+FM-AM, XM, VOL and TUNE/SEEK/CH codes. Codes for CD-AUX, CAMERA and
+OPEN/TILT have not been established. Do not infer codes for them from their
+labels.
 
 Send a key through QMP in headless mode:
 
@@ -309,6 +310,11 @@ panel code `0x01` is day/night, not MAP.
 | ZERO EMISSION | `0x4C` | `0x1F` | Opens the Zero Emission menu from the map | MCAN `PUSH_SW` |
 | POWER | `0xF0` | `0x05` | Toggles media on/off (`AudioSourceSelect`, audio bar overlay) | MCAN `AUDIO_ONOFF` (`20 0d`) |
 
+| FM-AM | `0x23` | `0x17` | Source category 1 (mode key `1a 02`); with the tuner current, opens `AvFMAMMain` | MCAN `PUSH_SW` |
+| XM | `0x3E` | `0x1B` | Source category 3 (mode key `1a 04`); with LA `0x77` current, opens the AV top screen | MCAN `PUSH_SW` |
+| VOL + / VOL − | `0x49` / `0x4A` | `0x00` / `0x01` | `30 71 02 … c9 01` / `c9 ff` to the audio processor on every screen | MCAN `PUSH_SW` |
+| TUNE/SEEK/CH − / + | `0x37` / `0x38` | `0x21` / `0x20` | On the radio screen `30 71 27 … 62` / `63`, then `00` on release | MCAN `PUSH_SW` |
+
 | Host key | Hard key | Panel control |
 |---|---:|---|
 | `N` | `0x44` | MENU |
@@ -316,6 +322,46 @@ panel code `0x01` is day/night, not MAP.
 | `T` | `0x31` | STATUS |
 | `Z` | `0x4C` | ZERO EMISSION |
 | `O` | `0xF0` | POWER |
+| `F` | `0x23` | FM-AM |
+| `X` | `0x3E` | XM |
+| `=` / `-` | `0x49` / `0x4A` | VOL + / VOL − |
+| `[` / `]` (or `F7` / `F8`) | `0x37` / `0x38` | TUNE/SEEK/CH − / + |
+
+The hard key to VKey pairs come from the MCAN table in the active
+`kepdrv.dll` (16 pairs; a sweep of `PUSH_SW` codes `0x00`–`0x7F` over
+`panel-key` confirmed that only these reach the guest): `0C→0D`, `11→07`,
+`12→06`, `23→17`, `2B→18`, `2C→19`, `31→1A`, `37→21`, `38→20`, `3E→1B`,
+`44→1C`, `47→1D`, `48→1E`, `49→00`, `4A→01`, `4C→1F`, plus `F0→05` for
+POWER.
+
+Source keys. `SystemCC.dll` turns the six source codes into
+`AudioSourceSelectCategory(n)`: `0x23` → 1, `0x48` → 2, `0x3E` → 3,
+`0x2C` → 4, `0x2B` → 5, `0x47` → 6. Its mode-key thread sends
+`20 71 00 00 00 00 1a <n+1>` to the board micom, which on a real unit
+switches the source and answers with a CeNet system information frame. When
+the key's category is the current source, SystemCC shows that source's screen
+instead (`NotifyShowAvTOP`). That is how the names were assigned: with the
+tuner LA `0x27` current only `0x23` opened `AvFMAMMain`, and with LA `0x77`
+(XM) current only `0x3E` did. CD-AUX is one of `0x48`, `0x2C`, `0x2B` and
+`0x47`; which one is not known yet, so these have no host key.
+
+The micom model answers categories 1 and 3 (`micom-audio-sources`, default
+on, synthetic): category 1 gets a tuner status frame (FM, 87.50 MHz, empty
+station name) and a system information frame for the tuner LA the head unit
+addresses (`0x27` EU RDS, `0x67` USA RBDS, `0x07` radio); category 3 gets a
+system information frame for XM (`0x77`). Other categories get no reply. So
+`F` switches to FM, and `F` again opens the FM screen. The tuner raster lives
+in the micom and is not modelled, so TUNE/SEEK/CH does not change the
+frequency.
+
+Volume. `0x49`/`0x4A` send volume steps on every screen tested. `0x11`/`0x12`
+also send `c9 01`/`c9 ff` on the map, but on the FM screen they send tuner
+`63`/`62`; their physical control is not identified. The TUNE/SEEK/CH
+directions follow from that pair: `0x11` (volume up on the map) sends `63`.
+
+`qom-set /machine panel-key <hex>` sends one `PUSH_SW` press and release by
+code (00–7F), for codes without a host key. Wait about 2.5 s between keys: a
+key sent while the previous one is still in progress is ignored.
 
 Service menu: on the map, `M M M O O M` (MAP three times, POWER twice, MAP)
 opens the system diagnostic menu (self diagnosis, confirmation/adjustment),

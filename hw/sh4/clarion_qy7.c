@@ -2,6 +2,7 @@
 #include "qemu/osdep.h"
 #include <math.h>
 #include "qemu/units.h"
+#include "qemu/cutils.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "qemu/error-report.h"
@@ -122,6 +123,7 @@ typedef struct QY7MachineState {
     uint8_t micom_generic_reply_subcode;
     bool micom_audio_off;
     bool micom_antitheft_release;
+    bool micom_audio_sources;
     bool gps_on;
     bool gps_rollover;
     uint8_t gps_status;
@@ -284,6 +286,7 @@ static void qy7_machine_instance_init(Object *obj)
     s->micom_generic_reply_subcode = 0;
     s->micom_audio_off = true;
     s->micom_antitheft_release = true;
+    s->micom_audio_sources = true;
     s->gps_on = true;
     s->gps_rollover = true;
     s->gps_status = 0x01;
@@ -731,6 +734,23 @@ static void qy7_set_can_rx(Object *obj, const char *value, Error **errp)
     clarion_scpu_can_rx(s->scpu, id, data, len);
 }
 
+/* qom-set /machine panel-key "4c": one MCAN bezel key press by its code */
+static void qy7_set_panel_key(Object *obj, const char *value, Error **errp)
+{
+    QY7MachineState *s = (QY7MachineState *)obj;
+    uint64_t code;
+
+    if (!s->mcan_panel) {
+        error_setg(errp, "panel-key is available after QY7 initialization");
+        return;
+    }
+    if (qemu_strtou64(value, NULL, 16, &code) || code > 0x7f) {
+        error_setg(errp, "panel-key expects a hexadecimal code 00..7f");
+        return;
+    }
+    clarion_mcan_panel_key(s->mcan_panel, code, true);
+}
+
 static void qy7_set_can_log(Object *obj, const char *value, Error **errp)
 {
     QY7MachineState *s = (QY7MachineState *)obj;
@@ -812,6 +832,16 @@ static void qy7_set_micom_antitheft_release(Object *obj, bool value,
                                              Error **errp)
 {
     ((QY7MachineState *)obj)->micom_antitheft_release = value;
+}
+
+static bool qy7_get_micom_audio_sources(Object *obj, Error **errp)
+{
+    return ((QY7MachineState *)obj)->micom_audio_sources;
+}
+
+static void qy7_set_micom_audio_sources(Object *obj, bool value, Error **errp)
+{
+    ((QY7MachineState *)obj)->micom_audio_sources = value;
 }
 
 typedef struct QY7ResetData {
@@ -1066,6 +1096,8 @@ static void qy7_init(MachineState *machine)
                           qmachine->micom_audio_off);
         qdev_prop_set_bit(micom, "cenet-antitheft-release",
                           qmachine->micom_antitheft_release);
+        qdev_prop_set_bit(micom, "audio-sources",
+                          qmachine->micom_audio_sources);
         qdev_realize_and_unref(micom, NULL, &error_fatal);
         scif1->micom = micom;
         scif1->micom_tx = clarion_micom_rx_byte;
@@ -1366,6 +1398,9 @@ static void qy7_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "can-rx", NULL, qy7_set_can_rx);
     object_class_property_set_description(oc, "can-rx",
         "Inject one CAN frame on QY7 as ID#DATA in hexadecimal");
+    object_class_property_add_str(oc, "panel-key", NULL, qy7_set_panel_key);
+    object_class_property_set_description(oc, "panel-key",
+        "Press one MCAN bezel key by its hexadecimal code (00..7f)");
     object_class_property_add_str(oc, "can-log", NULL, qy7_set_can_log);
     object_class_property_set_description(oc, "can-log",
         "Append QY7 CAN frames and mode changes to this file");
@@ -1385,6 +1420,13 @@ static void qy7_machine_class_init(ObjectClass *oc, const void *data)
         "The micom sends the CeNet 'audio mode off' notification after the "
         "link handshake, so the CEN driver reports a defined audio mode "
         "(synthetic, default on)");
+    object_class_property_add_bool(oc, "micom-audio-sources",
+                                   qy7_get_micom_audio_sources,
+                                   qy7_set_micom_audio_sources);
+    object_class_property_set_description(oc, "micom-audio-sources",
+        "The micom answers the FM-AM and XM source keys (mode key categories "
+        "1 and 3) with a CeNet system information frame for the tuner the "
+        "head unit talks to, or for XM (synthetic, default on)");
     object_class_property_add_bool(oc, "micom-antitheft-release",
                                    qy7_get_micom_antitheft_release,
                                    qy7_set_micom_antitheft_release);
