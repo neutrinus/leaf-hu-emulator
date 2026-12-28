@@ -283,6 +283,22 @@ For example, inject the `PUSH_SW`-shaped frame used by the T253 check:
 {"execute":"qom-set","arguments":{"path":"/machine","property":"can-rx","value":"280#400d01"}}
 ```
 
+`vcan-rx` takes the same `ID#DATA` value and always uses the SCPU `0x65`
+receive path; the frame is not offered to RCAN. Use it for an ID the guest
+listens for on both buses. The Leaf firmware does this with its diagnostic
+request ID `0x747`: an RCAN mailbox accepts it, so `can-rx` reaches only the
+RCAN side and the answer leaves as RCAN ID `0x767` (visible in `can-log`).
+With `vcan-rx` the request arrives from the vehicle CAN and the guest answers
+through the sub-CPU transmit request, which the SCPU trace of
+`-d guest_errors` shows as `51 30 00 07 67 02 50 c0 ...`:
+
+```json
+{"execute":"qom-set","arguments":{"path":"/machine","property":"vcan-rx","value":"747#0210C0FFFFFFFFFF"}}
+```
+
+A multi-frame answer continues only after a flow-control frame
+(`747#300000FFFFFFFFFF`) that arrives within about one second of guest time.
+
 Set `can-log` and `can-replay` as machine properties at launch:
 
 ```sh

@@ -790,6 +790,33 @@ static void qy7_set_can_rx(Object *obj, const char *value, Error **errp)
     clarion_scpu_can_rx(s->scpu, id, data, len);
 }
 
+/*
+ * qom-set /machine vcan-rx "747#0210C0": one frame on the vehicle CAN only.
+ * can-rx hands a frame to the RCAN controller first when one of its mailboxes
+ * accepts the ID, so an ID the guest listens for on both buses never reaches
+ * the sub-CPU through it.
+ */
+static void qy7_set_vcan_rx(Object *obj, const char *value, Error **errp)
+{
+    QY7MachineState *s = (QY7MachineState *)obj;
+    uint16_t id;
+    uint8_t data[8];
+    unsigned len = 0;
+
+    if (!s->scpu) {
+        error_setg(errp, "vcan-rx is available after QY7 initialization");
+        return;
+    }
+    if (!qy7_parse_can_frame(value, &id, data, &len)) {
+        error_setg(errp, "vcan-rx expects ID#DATA in hexadecimal");
+        return;
+    }
+
+    qemu_log_mask(LOG_GUEST_ERROR,
+                  "clarion-qy7: vcan-rx inject id=%03x len=%u\n", id, len);
+    clarion_scpu_can_rx(s->scpu, id, data, len);
+}
+
 /* qom-set /machine panel-key "4c": one MCAN bezel key press by its code */
 static void qy7_set_panel_key(Object *obj, const char *value, Error **errp)
 {
@@ -1570,6 +1597,10 @@ static void qy7_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "can-rx", NULL, qy7_set_can_rx);
     object_class_property_set_description(oc, "can-rx",
         "Inject one CAN frame on QY7 as ID#DATA in hexadecimal");
+    object_class_property_add_str(oc, "vcan-rx", NULL, qy7_set_vcan_rx);
+    object_class_property_set_description(oc, "vcan-rx",
+        "Inject one CAN frame on the QY7 vehicle CAN (sub-CPU) only, as "
+        "ID#DATA in hexadecimal");
     object_class_property_add_str(oc, "panel-key", NULL, qy7_set_panel_key);
     object_class_property_set_description(oc, "panel-key",
         "Press one MCAN bezel key by its hexadecimal code (00..7f)");
